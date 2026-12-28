@@ -33,6 +33,10 @@ timeout 30 "${broker[@]}" rpk topic consume store.stock --use-schema-registry=va
 # A finite JSON scenario must produce exactly the previewed events without a registry.
 traffic=("${stack[@]}" run --rm --no-deps -T -e KAFKA_SCHEMA_REGISTRY_URL= -v "$PWD/scenarios/traffic.json:/traffic.json:ro" payments)
 expected=$("${traffic[@]}" preview /traffic.json | jq -sc 'map(.value) | sort_by(.elapsed_ms)')
-"${traffic[@]}" run /traffic.json
+"${traffic[@]}" run /traffic.json | jq -e '.acknowledged == 488 and .elapsed_ms >= 20000'
 timeout 30 "${broker[@]}" rpk topic consume store.events -o :end -f '%v\n' |
   jq -se --argjson expected "$expected" 'sort_by(.elapsed_ms) == $expected'
+
+# A bounded run must stop at its count, even when that crosses a profile boundary.
+"${stock[@]}" run stock --count 7 | jq -e '.acknowledged == 7 and .topic == "store.stock"'
+timeout 30 "${stock[@]}" consume stock --count 3 | jq -se 'length == 3'

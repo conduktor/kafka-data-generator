@@ -1,3 +1,4 @@
+mod connection;
 mod kafka;
 mod scenario;
 mod schedule;
@@ -10,6 +11,7 @@ use std::{
 };
 
 use scenario::{Event, Scenario};
+use serde_json::json;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const PAYMENTS: &str = include_str!("../scenarios/payments.json");
@@ -17,20 +19,29 @@ const HELP: &str = "\
 Kafka Data Generator
 
 Offline commands
+  describe                   Print the machine-readable CLI contract
+  plan [SCENARIO]            Validate and report one cycle as JSON
   generate COUNT [SCENARIO]  Write COUNT JSON values as JSONL without waiting
   preview [SCENARIO]         Print one cycle with at_ms, topic, key and value
   example [NAME]             Print a built-in scenario as editable JSON
 
 Kafka commands
-  run [SCENARIO]             Create the topic, register Avro if needed and produce
+  run [SCENARIO]             Produce one cycle. Add --count N or --repeat
   replay [SCENARIO]          Read preview JSONL from stdin and replay its timing
-  consume [SCENARIO]         Print decoded values and commit the group's offsets
+  consume [SCENARIO]         Read one value. Add --count N or --follow
   check [SCENARIO]           Read one new record without committing offsets
 
-SCENARIO is payments (default), stock, traffic, a JSON file or - for stdin.
+SCENARIO is payments (default), stock, traffic, benchmark, a JSON file or - for stdin.
 Offline output is deterministic. A count can span multiple cycles.
-Kafka uses KAFKA_BOOTSTRAP_SERVERS (PLAINTEXT) and, for Avro,
-KAFKA_SCHEMA_REGISTRY_URL (HTTP). Override the group with KAFKA_GROUP_ID.
+Put options after the scenario. Replay reserves stdin for trace records.
+Set KAFKA_BOOTSTRAP_SERVERS and, for Avro, KAFKA_SCHEMA_REGISTRY_URL.
+KAFKA_SECURITY_PROTOCOL: PLAINTEXT (default), SSL, SASL_SSL or SASL_PLAINTEXT.
+KAFKA_SASL_MECHANISM: PLAIN (default), SCRAM-SHA-256 or SCRAM-SHA-512.
+Set KAFKA_SASL_USERNAME and KAFKA_SASL_PASSWORD for SASL. For HTTPS Basic
+auth use KAFKA_SCHEMA_REGISTRY_USERNAME and KAFKA_SCHEMA_REGISTRY_PASSWORD.
+KAFKA_TOPIC_MODE: existing (default), create (broker defaults) or demo (local).
+Set KAFKA_AUTO_REGISTER_SCHEMAS=false to require a registered Avro schema.
+Override the consumer group with KAFKA_GROUP_ID.
 
 https://github.com/conduktor/kafka-data-generator";
 
@@ -38,6 +49,7 @@ fn example(name: &str) -> Option<&'static str> {
     match name {
         "payments" => Some(PAYMENTS),
         "traffic" => Some(include_str!("../scenarios/traffic.json")),
+        "benchmark" => Some(include_str!("../scenarios/benchmark.json")),
         "stock" => Some(include_str!("../scenarios/stock.json")),
         _ => None,
     }
@@ -56,14 +68,10 @@ fn load(name: &str) -> Result<Scenario> {
     Scenario::parse(&input)
 }
 
-fn offline(out: &mut impl Write, scenario: &Scenario, count: Option<NonZeroUsize>) -> Result<()> {
-    let deadlines = schedule::deadlines(&scenario.stages, count.is_some());
-    for (n, at) in deadlines
-        .take(count.map_or(usize::MAX, NonZeroUsize::get))
-        .enumerate()
-    {
+fn offline(out: &mut impl Write, scenario: &Scenario, limit: Limit) -> Result<()> {
+    for (n, at) in schedule::deadlines(&scenario.stages, limit).enumerate() {
         let value = scenario.value(n, 0, at);
-        if count.is_some() {
+        if let Limit::Count(_) = limit {
             writeln!(out, "{value}")?;
         } else {
             let event = Event {
@@ -78,19 +86,75 @@ fn offline(out: &mut impl Write, scenario: &Scenario, count: Option<NonZeroUsize
     Ok(())
 }
 
+fn describe() -> serde_json::Value {
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "scenarios": ["payments", "stock", "traffic", "benchmark"],
+        "scenario_input": "name (payments by default), JSON file path, or - for stdin",
+        "encodings": ["json", "avro"],
+        "stage_examples": serde_json::from_str::<serde_json::Value>(include_str!("../scenarios/benchmark.json")).unwrap()["stages"],
+        "seed": "optional u64 per stage for reproducible random arrivals with a fixed count",
+        "offline": {
+            "example [NAME]": "scenario JSON",
+            "plan [SCENARIO]": "validated topic, encoding, duration_ms and records per cycle",
+            "generate COUNT [SCENARIO]": "JSONL values without delays",
+            "preview [SCENARIO]": "one cycle as JSONL with at_ms, topic, key and value"
+        },
+        "kafka": {
+            "run [SCENARIO] [--count N | --repeat]": "one cycle by default, JSON delivery summary on completion",
+            "replay [NAME_OR_FILE]": "read JSONL trace on stdin, JSON delivery summary on completion",
+            "consume [SCENARIO] [--count N | --follow]": "JSONL values, one by default, commits group offsets",
+            "check [SCENARIO]": "one fresh JSON value without committing any offsets"
+        },
+        "connection": {
+            "brokers": "KAFKA_BOOTSTRAP_SERVERS",
+            "avro_registry": "KAFKA_SCHEMA_REGISTRY_URL",
+            "topic_mode": "KAFKA_TOPIC_MODE defaults to existing",
+            "security_protocols": ["PLAINTEXT", "SSL", "SASL_SSL", "SASL_PLAINTEXT"],
+            "sasl_mechanisms": ["PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"]
+        },
+        "errors": "nonzero exit and diagnostics on stderr. Previous records may have been delivered"
+    })
+}
+
+fn count(value: Option<String>) -> Result<NonZeroUsize> {
+    value
+        .ok_or("expected a count")?
+        .parse()
+        .map_err(|_| "count must be a positive integer".into())
+}
+
+#[derive(Clone, Copy)]
+enum Limit {
+    Default,
+    Count(NonZeroUsize),
+    Continuous,
+}
+
 fn run() -> Result<()> {
-    let mut args = env::args().skip(1);
+    let mut args = env::args().skip(1).peekable();
     let command = args.next().unwrap_or_else(|| "--help".into());
-    let count = if command == "generate" {
-        let raw = args.next().ok_or("generate requires a count")?;
-        Some(
-            raw.parse()
-                .map_err(|_| "count must be a positive integer")?,
-        )
+    let mut limit = if command == "generate" {
+        Limit::Count(count(args.next())?)
     } else {
-        None
+        Limit::Default
     };
-    let name = args.next().unwrap_or_else(|| "payments".into());
+    let name = if matches!(
+        command.as_str(),
+        "run" | "consume" | "generate" | "preview" | "plan" | "replay" | "check" | "example"
+    ) && args.peek().is_some_and(|arg| !arg.starts_with("--"))
+    {
+        args.next().unwrap()
+    } else {
+        "payments".into()
+    };
+    if let Some(flag) = args.next() {
+        limit = match (command.as_str(), flag.as_str()) {
+            ("run", "--repeat") | ("consume", "--follow") => Limit::Continuous,
+            ("run" | "consume", "--count") => Limit::Count(count(args.next())?),
+            _ => return Err("unexpected argument, see --help".into()),
+        };
+    }
     if args.next().is_some() {
         return Err("too many arguments, see --help".into());
     }
@@ -98,19 +162,21 @@ fn run() -> Result<()> {
     match command.as_str() {
         "--help" | "-h" => writeln!(out, "{HELP}")?,
         "--version" | "-V" => writeln!(out, "{}", env!("CARGO_PKG_VERSION"))?,
+        "describe" => writeln!(out, "{}", describe())?,
+        "plan" => writeln!(out, "{}", load(&name)?.plan())?,
         "example" => write!(
             out,
             "{}",
-            example(&name).ok_or("expected payments, stock or traffic")?
+            example(&name).ok_or("expected payments, stock, traffic or benchmark")?
         )?,
-        "generate" | "preview" => offline(&mut out.lock(), &load(&name)?, count)?,
+        "generate" | "preview" => offline(&mut out.lock(), &load(&name)?, limit)?,
         "replay" if name == "-" => {
             return Err("replay reads its events from stdin, use a scenario file or name".into());
         }
         "replay" => kafka::replay(&load(&name)?, io::stdin().lock())?,
-        "run" => kafka::produce(&load(&name)?)?,
-        "consume" => kafka::consume(&load(&name)?, false)?,
-        "check" => kafka::consume(&load(&name)?, true)?,
+        "run" => kafka::produce(&load(&name)?, limit)?,
+        "consume" => kafka::consume(&load(&name)?, false, limit)?,
+        "check" => kafka::consume(&load(&name)?, true, limit)?,
         _ => return Err(format!("unknown command '{command}', see --help").into()),
     }
     Ok(())

@@ -9,29 +9,30 @@ use rdkafka::{
     ClientConfig, Message, Offset, TopicPartitionList,
     admin::{AdminClient, AdminOptions, NewTopic, TopicReplication},
     client::DefaultClientContext,
-    consumer::{BaseConsumer, Consumer},
+    consumer::{BaseConsumer, CommitMode, Consumer},
     error::RDKafkaErrorCode,
     producer::{DeliveryFuture, FutureProducer, FutureRecord},
 };
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{Result, Scenario, scenario::Event, schedule};
+use crate::connection::{Registry, client};
+use crate::{Limit, Result, Scenario, scenario::Event, schedule};
 
 const PARTITIONS: i32 = 3;
 const TIMEOUT: Duration = Duration::from_secs(15);
 
-fn client() -> Result<ClientConfig> {
-    let mut config = ClientConfig::new();
-    config.set("bootstrap.servers", env::var("KAFKA_BOOTSTRAP_SERVERS")?);
-    Ok(config)
-}
-
-fn create_topic(name: &str) -> Result<()> {
-    let admin: AdminClient<DefaultClientContext> = client()?.create()?;
-    let topic = NewTopic::new(name, PARTITIONS, TopicReplication::Fixed(1))
-        .set("segment.bytes", "8388608")
-        .set("retention.bytes", "16777216");
+fn create_topic(config: &ClientConfig, name: &str) -> Result<()> {
+    let topic = match env::var("KAFKA_TOPIC_MODE").as_deref() {
+        Err(env::VarError::NotPresent) | Ok("existing") => return Ok(()),
+        // Ask the broker for its defaults, including the replication factor.
+        Ok("create") => NewTopic::new(name, -1, TopicReplication::Fixed(-1)),
+        Ok("demo") => NewTopic::new(name, PARTITIONS, TopicReplication::Fixed(1))
+            .set("segment.bytes", "8388608")
+            .set("retention.bytes", "16777216"),
+        _ => return Err("KAFKA_TOPIC_MODE must be existing, create or demo".into()),
+    };
+    let admin: AdminClient<DefaultClientContext> = config.create()?;
     let opts = AdminOptions::new().request_timeout(Some(TIMEOUT));
     let result = block_on(admin.create_topics([&topic], &opts))?;
     match result.as_slice() {
@@ -45,18 +46,22 @@ fn schema_id(topic: &str, schema: &Schema, register: bool) -> Result<u32> {
     struct RegisteredSchema {
         id: u32,
     }
-    let registry = env::var("KAFKA_SCHEMA_REGISTRY_URL")?;
-    let subject = format!("{}/subjects/{topic}-value", registry.trim_end_matches('/'));
+    let registry = Registry::from_env(TIMEOUT)?;
+    let subject = format!(
+        "{}/subjects/{topic}-value",
+        registry.url.trim_end_matches('/')
+    );
     // Readers look up the exact schema without registering a new version.
     let url = if register {
         format!("{subject}/versions")
     } else {
         subject
     };
-    let response: RegisteredSchema = ureq::post(url)
-        .config()
-        .timeout_global(Some(TIMEOUT))
-        .build()
+    let mut request = registry.agent.post(url);
+    if let Some(auth) = registry.authorization {
+        request = request.header("Authorization", auth);
+    }
+    let response: RegisteredSchema = request
         .send_json(serde_json::json!({ "schema": serde_json::to_string(schema)? }))?
         .body_mut()
         .read_json()?;
@@ -91,12 +96,16 @@ fn acknowledge(pending: &mut Vec<DeliveryFuture>) -> Result<()> {
     Ok(())
 }
 
-pub fn produce(scenario: &Scenario) -> Result<()> {
+pub fn produce(scenario: &Scenario, limit: Limit) -> Result<()> {
     let run = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros() as u64;
-    let events = schedule::deadlines(&scenario.stages, scenario.repeat)
+    let events = schedule::deadlines(&scenario.stages, limit)
         .enumerate()
         .map(|(n, at)| Ok((at, scenario.value(n, run, at))));
-    let duration = Duration::from_secs(scenario.stages.iter().map(|s| u64::from(s.seconds)).sum());
+    let duration = if matches!(limit, Limit::Default) {
+        schedule::cycle(&scenario.stages).0
+    } else {
+        Duration::ZERO
+    };
     send(scenario, events, duration)
 }
 
@@ -122,17 +131,26 @@ fn send(
     duration: Duration,
 ) -> Result<()> {
     let topic = &scenario.topic;
-    create_topic(topic)?;
+    let mut config = client()?;
+    create_topic(&config, topic)?;
     let schema = scenario.schema()?;
     let avro = match &schema {
         Some(s) => Some((
             s,
             GenericDatumWriter::builder(s).build()?,
-            schema_id(topic, s, true)?,
+            schema_id(
+                topic,
+                s,
+                match env::var("KAFKA_AUTO_REGISTER_SCHEMAS").as_deref() {
+                    Err(env::VarError::NotPresent) | Ok("true") => true,
+                    Ok("false") => false,
+                    _ => return Err("KAFKA_AUTO_REGISTER_SCHEMAS must be true or false".into()),
+                },
+            )?,
         )),
         None => None,
     };
-    let producer: FutureProducer = client()?
+    let producer: FutureProducer = config
         .set("enable.idempotence", "true")
         .set("delivery.timeout.ms", TIMEOUT.as_millis().to_string())
         .create()?;
@@ -162,15 +180,18 @@ fn send(
     }
     acknowledge(&mut pending)?;
     sleep(duration.saturating_sub(start.elapsed()));
-    eprintln!(
-        "Acknowledged {sent} messages in {:.3}s, maximum send delay {:.1}ms",
-        start.elapsed().as_secs_f64(),
-        max_delay.as_secs_f64() * 1000.0
-    );
+    writeln!(
+        io::stdout().lock(),
+        "{}",
+        serde_json::json!({
+            "topic": topic, "acknowledged": sent,
+            "elapsed_ms": start.elapsed().as_millis(), "max_send_delay_ms": max_delay.as_micros() as f64 / 1000.0
+        })
+    )?;
     Ok(())
 }
 
-pub fn consume(scenario: &Scenario, check: bool) -> Result<()> {
+pub fn consume(scenario: &Scenario, check: bool, limit: Limit) -> Result<()> {
     let topic = &scenario.topic;
     let schema = scenario.schema()?;
     let avro = match &schema {
@@ -185,9 +206,17 @@ pub fn consume(scenario: &Scenario, check: bool) -> Result<()> {
     } else {
         env::var("KAFKA_GROUP_ID").unwrap_or_else(|_| format!("datagen-{topic}"))
     };
+    let mut remaining = match limit {
+        Limit::Default => Some(1),
+        Limit::Count(n) => Some(n.get()),
+        Limit::Continuous => None,
+    };
     let consumer: BaseConsumer = client()?
         .set("group.id", group)
-        .set("enable.auto.commit", if check { "false" } else { "true" })
+        .set(
+            "enable.auto.commit",
+            if remaining.is_none() { "true" } else { "false" },
+        )
         .set("enable.auto.offset.store", "false")
         .set("auto.commit.interval.ms", "1000")
         .set("auto.offset.reset", "earliest")
@@ -210,9 +239,18 @@ pub fn consume(scenario: &Scenario, check: bool) -> Result<()> {
         consumer.subscribe(&[topic])?;
     }
     loop {
-        let message = consumer
-            .poll(check.then_some(TIMEOUT))
-            .ok_or("no new record received")??;
+        // With a finite timeout, poll also returns None after a rebalance.
+        // Preserve the original idle deadline while handling those callbacks.
+        let deadline = remaining.map(|_| Instant::now() + TIMEOUT);
+        let message = loop {
+            let wait = deadline.map(|end| end.saturating_duration_since(Instant::now()));
+            if wait == Some(Duration::ZERO) {
+                return Err("no record received within 15 seconds".into());
+            }
+            if let Some(result) = consumer.poll(wait) {
+                break result?;
+            }
+        };
         let bytes = message.payload().ok_or("missing payload")?;
         let value = match &avro {
             Some((reader, id)) => decode(reader, *id, bytes)?,
@@ -226,6 +264,13 @@ pub fn consume(scenario: &Scenario, check: bool) -> Result<()> {
             return Ok(());
         }
         consumer.store_offset_from_message(&message)?;
+        if let Some(n) = &mut remaining {
+            *n -= 1;
+            if *n == 0 {
+                consumer.commit_consumer_state(CommitMode::Sync)?;
+                return Ok(());
+            }
+        }
     }
 }
 

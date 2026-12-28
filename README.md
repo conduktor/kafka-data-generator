@@ -1,84 +1,122 @@
 # Kafka Data Generator
 
-[![Test and release](https://github.com/conduktor/kafka-data-generator/actions/workflows/ci.yml/badge.svg)](https://github.com/conduktor/kafka-data-generator/actions/workflows/ci.yml)
-[Docker Hub](https://hub.docker.com/r/conduktor/kafka-data-generator) · [Linux binaries](https://github.com/conduktor/kafka-data-generator/releases) · [Apache 2.0](LICENSE)
+Build reproducible Kafka benchmarks from rate profiles. Generate JSONL offline, stream JSON or Avro to Kafka, or replay the same keys, payloads and timing against different consumers.
 
-A card payment fails. Half a second later, the retry goes through. Does your dashboard count one order or two?
+![Constant rate, linear ramp, staircase, periodic bursts, sine wave, exponential ramp, Gaussian peak and seeded arrivals.](assets/profiles.svg)
 
-Generate synthetic test data as JSON Lines on your laptop, or send JSON and Avro events to Kafka. This small Rust CLI can replay the same traffic every time you change your consumer.
-
-## Two attempts, one order
-
-Try it with Docker. You don't need a Kafka cluster.
+The [benchmark scenario](scenarios/benchmark.json) schedules **8,137 records over 75 seconds**. It steps from 100 to 400 records/s to find a saturation point, pauses for five seconds to measure lag recovery, then sends 250 ms bursts every two seconds.
 
 ```sh
-docker run --rm conduktor/kafka-data-generator:0.1.0 generate 2
+kafka-data-generator plan benchmark              # Validate offline
+kafka-data-generator preview benchmark > bench.jsonl
 ```
 
-| order_id | attempt | amount_cents | status |
-| --- | ---: | ---: | --- |
-| order-0-0 | 1 | 500 | DECLINED |
-| order-0-0 | 2 | 500 | APPROVED |
+These are open workloads. The schedule sets the target rate independently of consumer throughput. Add a `seed` to any rate profile to randomize arrival times while keeping the record count fixed. Reusing the seed reproduces the same timing.
 
-Both events carry the same customer email and order ID. On Kafka, the order ID is also the key, so both attempts land on the same partition.
+[Linux binaries](https://github.com/conduktor/kafka-data-generator/releases) · [Docker image](https://hub.docker.com/r/conduktor/kafka-data-generator) · [CI](https://github.com/conduktor/kafka-data-generator/actions/workflows/ci.yml) · [Apache 2.0](LICENSE)
 
-Need a fixture for a test? Change `2` to `10000` and redirect stdout to a file. You get one JSON object per line, immediately and in the same order on every run.
+## Compose a traffic spike
 
-## Replay a flash sale
+![Target produce rate over 20 seconds. A linear ramp reaches 10 records/s, a Gaussian peak reaches 100 records/s at 10 seconds, then the rate falls to zero.](assets/traffic.svg)
 
-![Traffic ramps from 0 to 10 events per second, peaks at 100 after 10 seconds, then falls to zero at 20 seconds.](assets/traffic.svg)
+[**488 records**](scenarios/traffic.json) · **20 seconds** · **244 distinct keys** · **100 records/s peak**
 
-How long does your consumer take to catch up after the spike? Start a local Redpanda broker with Schema Registry and a stream of payments, then replay 244 shopping sessions on `store.events`.
+```json
+[
+  { "shape": "linear", "seconds": 5, "from": 0, "to": 10 },
+  { "shape": "bell", "seconds": 10, "base": 10, "peak": 100, "sigma": 1.5 },
+  { "shape": "linear", "seconds": 5, "from": 10, "to": 0 }
+]
+```
+
+These are the three stages of the built-in `traffic` scenario. Increase `sigma` to widen the peak. Use `example benchmark` to get editable JSON for all profiles, including a `pause` stage.
+
+## Reproduce a benchmark
+
+Save a trace once. Replay it against two versions of a consumer and compare peak lag and recovery time. Each line specifies a relative send time in milliseconds, a topic, a Kafka key and a value.
 
 ```sh
+kafka-data-generator preview traffic > spike.jsonl
+kafka-data-generator replay traffic < spike.jsonl
+```
+
+`preview` runs offline. `replay` uses [your Kafka connection](#connect-to-kafka) and reads the trace in order. Edit the payloads or timestamps to reproduce a failure. Keep `at_ms` nondecreasing and the key consistent with the payload. Earlier records may already be in Kafka if a later line fails validation.
+
+To generate a fresh workload, edit the [scenario](scenarios/traffic.json) and run it directly.
+
+```sh
+kafka-data-generator example traffic > workload.json
+kafka-data-generator plan workload.json
+kafka-data-generator run workload.json
+```
+
+The result reports acknowledged records, elapsed time and maximum send delay relative to the schedule. Measure consumer lag and end-to-end latency separately.
+
+## Model related events
+
+- [**traffic**](scenarios/traffic.json) sends JSON views and checkouts to `store.events`. Both templates use `"session-{{cycle}}"` as the key. Each pair gets a new session ID.
+- [**payments**](scenarios/payments.json) writes Avro to `payments.transactions` at two records/s. Every fifth order produces two attempts with the same `order_id`.
+- [**stock**](scenarios/stock.json) uses a second Avro schema. Each SKU gets two stock deltas and each record gets its own sequence number via `{{seq}}`.
+
+Each scenario targets one topic. Cross-topic relationships such as orders → payments → shipments are [open for discussion](https://github.com/conduktor/kafka-data-generator/issues/new).
+
+## Automate with a CLI or an agent
+
+```sh
+kafka-data-generator describe                    # JSON command and capability discovery
+kafka-data-generator plan traffic               # Local validation, no network calls
+kafka-data-generator generate 10000 stock > fixtures.jsonl
+```
+
+```json
+{"duration_ms":20000,"encoding":"json","key":"session","records":488,"topic":"store.events"}
+```
+
+`plan traffic` returns the object above. Pass `-` as the scenario to read JSON from stdin. Use `generate` for raw values without delays and `preview` for replayable traces.
+
+- `run` sends one cycle. `consume` reads one record and commits the group offset. Use `--count N` for an exact count, `run --repeat` or `consume --follow` for continuous traffic.
+- stdout carries JSON or JSONL. Diagnostics go to stderr. Check the exit status before using output. A failed run can leave a partial result.
+
+## Connect to Kafka
+
+Set `KAFKA_BOOTSTRAP_SERVERS` to a comma-separated list of `host:port` pairs. By default the CLI uses PLAINTEXT and expects an existing topic. Set `KAFKA_TOPIC_MODE=create` to request the broker's partition and replication defaults.
+
+For [Confluent Cloud](https://docs.confluent.io/cloud/current/cp-component/clients-cloud-config.html) with API keys, load credentials from your secret store. Kafka and Schema Registry use separate keys.
+
+```sh
+export KAFKA_BOOTSTRAP_SERVERS="$KAFKA_ENDPOINT"
+export KAFKA_SECURITY_PROTOCOL=SASL_SSL KAFKA_SASL_MECHANISM=PLAIN
+export KAFKA_SASL_USERNAME="$KAFKA_API_KEY" KAFKA_SASL_PASSWORD="$KAFKA_API_SECRET"
+# Avro only
+export KAFKA_SCHEMA_REGISTRY_URL="$SR_ENDPOINT"
+export KAFKA_SCHEMA_REGISTRY_USERNAME="$SR_API_KEY" KAFKA_SCHEMA_REGISTRY_PASSWORD="$SR_API_SECRET"
+```
+
+Avro registers the value schema under `<topic>-value`. Set `KAFKA_AUTO_REGISTER_SCHEMAS=false` to require a matching registered schema.
+
+<details>
+<summary>TLS, mTLS and SCRAM for Apache Kafka, Redpanda and Confluent Platform</summary>
+
+Use `SSL` for TLS or `SASL_SSL` with `PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512`. For private CAs, set `KAFKA_SSL_CA_LOCATION` and `KAFKA_SCHEMA_REGISTRY_SSL_CA_LOCATION` to the respective PEM files. For broker mTLS, set `KAFKA_SSL_CERTIFICATE_LOCATION` and `KAFKA_SSL_KEY_LOCATION`, plus `KAFKA_SSL_KEY_PASSWORD` for an encrypted key. Registry Basic auth requires HTTPS.
+
+</details>
+
+## Run locally with Docker
+
+```sh
+docker run --rm conduktor/kafka-data-generator:0.2.0 preview traffic > spike.jsonl
 git clone https://github.com/conduktor/kafka-data-generator.git
 cd kafka-data-generator
 docker compose up -d --wait
-
-docker run --rm conduktor/kafka-data-generator:0.1.0 preview traffic > rush.jsonl
-docker compose run --rm --no-deps -T payments replay traffic < rush.jsonl
-```
-
-Keep `rush.jsonl` with your test. Each line holds a send time in milliseconds from the start, a topic, a key and a value. Run the last command again after a code change. Or edit the trace to reproduce a particular failure.
-
-`replay` reads the trace as it goes. Keep times in ascending order and keys consistent with the payload. If a line fails validation, earlier records may already be in Kafka.
-
-## Design your own traffic
-
-Start with the scenario closest to your test.
-
-| Scenario | Kafka format | What to try |
-| --- | --- | --- |
-| [payments](scenarios/payments.json) | Avro | Two attempts per second. Every fifth order needs a retry. Check your revenue calculation. |
-| [traffic](scenarios/traffic.json) | JSON | Pair a product view with a checkout. Change the height or width of the Gaussian spike and watch consumer lag. |
-| [stock](scenarios/stock.json) | Avro | Add 10 units, sell one, then switch SKUs. Check the balance for each product. |
-
-Export a scenario, edit its payloads or rates, then inspect the schedule offline.
-
-```sh
-docker run --rm conduktor/kafka-data-generator:0.1.0 example traffic > sale.json
-docker run --rm -i conduktor/kafka-data-generator:0.1.0 preview - < sale.json
-```
-
-Combine constant rates, linear ramps and bell curves. To link events, put `"session-{{cycle}}"` in both the view and checkout templates. They share an ID until the list starts over. Use `{{seq}}` for a unique number per event.
-
-Want one ID to follow an order across orders, payments and shipments? Each scenario currently writes to one topic. [Share the sequence you'd like to model](https://github.com/conduktor/kafka-data-generator/issues/new).
-
-## Send it to Kafka
-
-With the local stack running, stream your edited scenario, inspect payments, then shut down the demo.
-
-```sh
-docker compose run --rm --no-deps -T payments run - < sale.json
-docker compose run --rm --no-deps payments consume
-# Press Ctrl+C to stop reading.
+docker compose run --rm --no-deps -T payments replay traffic < ../spike.jsonl
+docker compose run --rm --no-deps -T payments consume --count 4
 docker compose down -v
 ```
 
-For your own test cluster, set `KAFKA_BOOTSTRAP_SERVERS` (PLAINTEXT). For Avro, add `KAFKA_SCHEMA_REGISTRY_URL` (HTTP). The generator creates missing topics and registers Avro value schemas. Run `--help` for all commands.
+Compose starts Redpanda, Schema Registry and a continuous Avro producer. The local `demo` topic mode uses three partitions, one replica and bounded retention.
 
 ## Contribute
 
-Have a small scenario that caught a real bug? Open a pull request with synthetic data and tell us what to look for. Run `cargo test --locked` with Rust and CMake installed. For the Kafka tests, run `docker build -t kafka-data-generator:local .` and `./smoke.sh` with Docker Compose, jq and GNU timeout.
+Small, reproducible scenarios are welcome. Include synthetic data and the behavior you're testing. Run `cargo test --locked` with Rust, CMake and OpenSSL 3 development files. Run `docker build -t kafka-data-generator:local .` and `./smoke.sh` for broker tests with Docker Compose, jq and GNU timeout.
 
-Built by [Conduktor](https://www.conduktor.io/get-started) · [Apache License 2.0](LICENSE)
+[Conduktor](https://www.conduktor.io/get-started) · [Apache License 2.0](LICENSE)

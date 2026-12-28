@@ -3,6 +3,9 @@
 set -eu
 mkdir /licenses
 cp LICENSE /licenses/
+mkdir /licenses/openssl
+cp LICENSE /licenses/openssl/LICENSE
+printf "%s\n" "This product includes software developed by the OpenSSL Project (https://www.openssl.org/)." > /licenses/openssl/NOTICE
 doc="$(rustc --print sysroot)/share/doc/rust"
 gzip -c "$doc/COPYRIGHT-library.html" > /licenses/rust-library.html.gz
 cp -R "$doc/licenses" /licenses/rust

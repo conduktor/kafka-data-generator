@@ -62,3 +62,112 @@ fn invalid_traces_fail_before_contacting_kafka() {
             .contains("trace line 1: expected topic store.stock")
     );
 }
+
+#[test]
+fn rejects_inconsistent_security_settings_without_echoing_credentials() {
+    let secret = "value-that-must-not-appear";
+    for (settings, expected) in [
+        (
+            vec![("KAFKA_SASL_PASSWORD", secret)],
+            "KAFKA_SECURITY_PROTOCOL",
+        ),
+        (
+            vec![
+                ("KAFKA_SECURITY_PROTOCOL", "SASL_SSL"),
+                ("KAFKA_SASL_USERNAME", secret),
+            ],
+            "KAFKA_SASL_PASSWORD",
+        ),
+        (
+            vec![
+                ("KAFKA_SECURITY_PROTOCOL", "SASL_SSL"),
+                ("KAFKA_SASL_MECHANISM", "unknown"),
+            ],
+            "KAFKA_SASL_MECHANISM",
+        ),
+        (
+            vec![
+                ("KAFKA_SECURITY_PROTOCOL", "SSL"),
+                ("KAFKA_SSL_KEY_LOCATION", secret),
+            ],
+            "KAFKA_SSL_CERTIFICATE_LOCATION",
+        ),
+        (
+            vec![
+                ("KAFKA_SCHEMA_REGISTRY_USERNAME", "user"),
+                ("KAFKA_SCHEMA_REGISTRY_PASSWORD", secret),
+            ],
+            "HTTPS",
+        ),
+        (
+            vec![(
+                "KAFKA_SCHEMA_REGISTRY_URL",
+                "https://user:value-that-must-not-appear@localhost",
+            )],
+            "without credentials",
+        ),
+        (vec![("KAFKA_TOPIC_MODE", "invalid")], "KAFKA_TOPIC_MODE"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_kafka-data-generator"))
+            .args(["run", "stock"])
+            .env_clear()
+            .env("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+            .env("KAFKA_SCHEMA_REGISTRY_URL", "http://localhost:8081")
+            .envs(settings)
+            .output()
+            .unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert!(
+            error.contains(expected) && !error.contains(secret),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn offline_plans_match_the_trace_for_each_discovered_scenario() {
+    let metadata = cli(&["describe"], &[]);
+    let contract: Value = serde_json::from_slice(&metadata.stdout).unwrap();
+    assert_eq!(contract["version"], env!("CARGO_PKG_VERSION"));
+    for scenario in contract["scenarios"].as_array().unwrap() {
+        let name = scenario.as_str().unwrap();
+        let input = cli(&["example", name], &[]);
+        let output = cli(&["plan", "-"], &input.stdout);
+        assert!(output.status.success() && output.stderr.is_empty());
+        let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let preview = cli(&["preview", name], &[]);
+        let events: Vec<_> = serde_json::Deserializer::from_slice(&preview.stdout)
+            .into_iter::<Value>()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(plan["records"], events.len());
+        assert!(events.iter().all(|e| e["topic"] == plan["topic"]));
+        assert!(events.last().unwrap()["at_ms"].as_u64() <= plan["duration_ms"].as_u64());
+        if name == "traffic" {
+            assert_eq!(plan["records"], 488);
+            assert_eq!(plan["duration_ms"], 20000);
+        }
+    }
+}
+
+#[test]
+fn invalid_or_conflicting_limits_never_start_a_run() {
+    for args in [
+        &["run", "--repeat", "--count", "2"][..],
+        &["consume", "--count", "0"],
+        &["run", "--count"],
+        &["plan", "--repeat"],
+        &["consume", "--repeat"],
+        &["run", "payments", "--follow"],
+        &["describe", "anything"],
+    ] {
+        let result = cli(args, &[]);
+        assert!(!result.status.success() && result.stdout.is_empty());
+        assert!(
+            !String::from_utf8(result.stderr)
+                .unwrap()
+                .contains("KAFKA_BOOTSTRAP_SERVERS")
+        );
+    }
+}

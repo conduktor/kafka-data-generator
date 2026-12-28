@@ -20,6 +20,5 @@
   },
   "stages": [
     { "shape": "constant", "seconds": 60, "rate": 2 }
-  ],
-  "repeat": true
+  ]
 }

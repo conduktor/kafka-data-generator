@@ -17,8 +17,6 @@ pub struct Scenario {
     source: Source,
     encoding: Encoding,
     pub stages: Vec<Stage>,
-    #[serde(default)]
-    pub repeat: bool,
 }
 
 #[derive(Deserialize)]
@@ -94,6 +92,15 @@ impl Scenario {
             }
         }
         Ok(scenario)
+    }
+
+    pub fn plan(&self) -> Value {
+        let (duration, records) = schedule::cycle(&self.stages);
+        json!({
+            "topic": self.topic, "key": self.key,
+            "encoding": match self.encoding { Encoding::Json => "json", Encoding::Avro {..} => "avro" },
+            "duration_ms": duration.as_millis(), "records": records
+        })
     }
 
     pub fn schema(&self) -> Result<Option<Schema>> {

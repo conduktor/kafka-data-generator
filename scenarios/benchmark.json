@@ -1,0 +1,22 @@
+{
+  "topic": "bench.events",
+  "key": "id",
+  "encoding": { "type": "json" },
+  "source": {
+    "type": "templates",
+    "values": [
+      { "id": "event-{{seq}}", "scheduled_ms": "{{elapsed_ms}}" }
+    ]
+  },
+  "stages": [
+    { "shape": "constant", "seconds": 5, "rate": 20 },
+    { "shape": "linear", "seconds": 5, "from": 20, "to": 100 },
+    { "shape": "stairs", "seconds": 20, "from": 100, "to": 400, "levels": 4 },
+    { "shape": "pause", "seconds": 5 },
+    { "shape": "burst", "seconds": 10, "base": 0, "peak": 500, "period_ms": 2000, "width_ms": 250 },
+    { "shape": "sine", "seconds": 10, "base": 10, "peak": 90, "period_ms": 5000 },
+    { "shape": "exponential", "seconds": 5, "from": 10, "to": 1000 },
+    { "shape": "bell", "seconds": 10, "base": 10, "peak": 100, "sigma": 1.5 },
+    { "shape": "constant", "seconds": 5, "rate": 20, "seed": 42 }
+  ]
+}
