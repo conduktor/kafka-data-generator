@@ -12,11 +12,16 @@ docker run --rm --pull never "$DATAGEN_IMAGE" preview |
 "${stack[@]}" up --no-build --wait --wait-timeout 90 -d generator
 # Decode with the broker's independent client to catch framing or schema mistakes.
 broker=("${stack[@]}" exec -T redpanda)
+# Wait until the producer has created its topics and registered its schema.
+"${broker[@]}" curl -fs --retry 20 --retry-delay 1 --retry-all-errors \
+  http://localhost:8081/subjects/payments.transactions-value/versions | jq -e '. == [1]'
 timeout 30 "${broker[@]}" rpk topic consume payments.transactions --use-schema-registry=value -o start -n 12 -f '%v\n' |
   jq -se 'group_by(.order_id) | any(map(.status) == ["DECLINED", "APPROVED"] and .[0].email == .[1].email)'
 
 "${stack[@]}" restart generator
-"${stack[@]}" exec -T generator /datagen check checkout | jq -se 'map(.topic) | sort == ["orders.created","payments.transactions","shipments.dispatched"]'
+for topic in orders.created payments.transactions shipments.dispatched; do
+  timeout 30 "${broker[@]}" rpk topic consume "$topic" -o end -n 1 -f '%k\n' | grep -E '^order-[0-9]+-[0-9]+$'
+done
 "${broker[@]}" curl -fsS http://localhost:8081/subjects/payments.transactions-value/versions | jq -e '. == [1]'
 
 # A second Avro record type must use its own registered schema.
@@ -39,7 +44,7 @@ timeout 30 "${broker[@]}" rpk topic consume store.events -o :end -f '%v\n' |
 
 # A bounded run must stop at its count, even when that crosses a profile boundary.
 "${generator[@]}" run stock --count 7 | jq -e '.acknowledged == 7 and .topic == "store.stock"'
-timeout 30 "${generator[@]}" consume stock --count 3 | jq -se 'length == 3'
+timeout 30 "${broker[@]}" rpk topic consume store.stock -o :end -f '%k\n' | wc -l | grep -Ex '[[:space:]]*19'
 
 # Offline run ID 0 distinguishes replayed records from the continuous demo.
 trace=$(docker run --rm --pull never "$DATAGEN_IMAGE" preview checkout | jq -sc '.[0:16]')
@@ -56,3 +61,6 @@ for topic in orders.created payments.transactions shipments.dispatched; do
       [split("\n")[] | select(startswith("order-0-")) | split("\t") | {key:.[0],value:(.[1]|fromjson)}] | ordered ==
       ([$trace[] | select(.topic == $topic) | {key,value}] | ordered)'
 done
+
+# Neither the generator nor the independent readers above should create a consumer group.
+"${broker[@]}" rpk group list --format json | jq -e 'length == 0'

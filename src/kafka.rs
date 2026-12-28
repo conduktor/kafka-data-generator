@@ -3,13 +3,12 @@ use std::io::{self, BufRead, Write};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use apache_avro::{Schema, reader::datum::GenericDatumReader, writer::datum::GenericDatumWriter};
+use apache_avro::{Schema, writer::datum::GenericDatumWriter};
 use futures_executor::block_on;
 use rdkafka::{
-    ClientConfig, Message, Offset, TopicPartitionList,
+    ClientConfig,
     admin::{AdminClient, AdminOptions, NewTopic, TopicReplication},
     client::DefaultClientContext,
-    consumer::{BaseConsumer, CommitMode, Consumer},
     error::RDKafkaErrorCode,
     producer::{DeliveryFuture, FutureProducer, FutureRecord},
 };
@@ -66,7 +65,7 @@ fn schema_id(topic: &str, schema: &Schema, register: bool) -> Result<u32> {
         "{}/subjects/{topic}-value",
         registry.url.trim_end_matches('/')
     );
-    // Readers look up the exact schema without registering a new version.
+    // With auto-registration disabled, require the exact schema under this subject.
     let url = if register {
         format!("{subject}/versions")
     } else {
@@ -92,16 +91,6 @@ fn encode(schema: &Schema, writer: &GenericDatumWriter, id: u32, value: Value) -
         apache_avro::types::Value::try_from(value)?.resolve(schema)?,
     )?;
     Ok(bytes)
-}
-
-fn decode(reader: &GenericDatumReader, id: u32, bytes: &[u8]) -> Result<Value> {
-    let Some((header, mut payload)) = bytes.split_first_chunk::<5>() else {
-        return Err("invalid Schema Registry header".into());
-    };
-    if header[0] != 0 || header[1..] != id.to_be_bytes() {
-        return Err("unexpected schema ID or magic byte".into());
-    }
-    Ok(reader.read_value(&mut payload)?.try_into()?)
 }
 
 fn acknowledge(pending: &mut Vec<DeliveryFuture>) -> Result<()> {
@@ -215,116 +204,10 @@ fn send(
     Ok(())
 }
 
-pub fn consume(scenario: &Scenario, check: bool, limit: Limit) -> Result<()> {
-    let topics: Vec<_> = scenario.outputs.iter().map(|o| o.topic.as_str()).collect();
-    let mut readers = Vec::with_capacity(topics.len());
-    for output in &scenario.outputs {
-        readers.push(if let Some(schema) = output.schema() {
-            Some((
-                GenericDatumReader::builder(schema).build()?,
-                schema_id(&output.topic, schema, false)?,
-            ))
-        } else {
-            None
-        });
-    }
-    let group = if check {
-        "datagen-check".to_string()
-    } else {
-        env::var("KAFKA_GROUP_ID").unwrap_or_else(|_| format!("datagen-{}", topics[0]))
-    };
-    let mut remaining = match limit {
-        Limit::Default => Some(1),
-        Limit::Count(n) => Some(n.get()),
-        Limit::Continuous => None,
-    };
-    let consumer: BaseConsumer = client()?
-        .set("group.id", group)
-        .set(
-            "enable.auto.commit",
-            if remaining.is_none() { "true" } else { "false" },
-        )
-        .set("enable.auto.offset.store", "false")
-        .set("auto.commit.interval.ms", "1000")
-        .set("auto.offset.reset", "earliest")
-        .create()?;
-    if check {
-        // Assign directly. A health check must never join the demo group or advance its offsets.
-        let mut partitions = TopicPartitionList::new();
-        for topic in &topics {
-            let metadata = consumer.fetch_metadata(Some(topic), TIMEOUT)?;
-            let info = metadata
-                .topics()
-                .iter()
-                .find(|t| t.name() == *topic)
-                .filter(|t| !t.partitions().is_empty())
-                .ok_or_else(|| format!("no partitions for topic {topic}"))?;
-            for partition in info.partitions() {
-                partitions.add_partition_offset(topic, partition.id(), Offset::End)?;
-            }
-        }
-        consumer.assign(&partitions)?;
-    } else {
-        consumer.subscribe(&topics)?;
-    }
-    let mut seen = vec![false; topics.len()];
-    let mut deadline = remaining.map(|_| Instant::now() + TIMEOUT);
-    loop {
-        // A rebalance can return None before the poll timeout expires. Keep
-        // the same deadline until we receive a record, or check every topic.
-        let message = loop {
-            let wait = deadline.map(|end| end.saturating_duration_since(Instant::now()));
-            if wait == Some(Duration::ZERO) {
-                return Err("no record received within 15 seconds".into());
-            }
-            if let Some(result) = consumer.poll(wait) {
-                break result?;
-            }
-        };
-        let bytes = message.payload().ok_or("missing payload")?;
-        let index = scenario.output_index(message.topic())?;
-        if check && seen[index] {
-            continue;
-        }
-        let value = match &readers[index] {
-            Some((reader, id)) => decode(reader, *id, bytes)?,
-            None => serde_json::from_slice(bytes)?,
-        };
-        let key = scenario.outputs[index].key(&value)?;
-        if message.key() != Some(key.as_bytes()) {
-            return Err("Kafka key does not match the configured field".into());
-        }
-        if topics.len() == 1 {
-            writeln!(io::stdout().lock(), "{value}")?;
-        } else {
-            writeln!(
-                io::stdout().lock(),
-                "{}",
-                serde_json::json!({"topic": message.topic(), "key": key, "value": value})
-            )?;
-        }
-        if check {
-            seen[index] = true;
-            if seen.iter().all(|&ok| ok) {
-                return Ok(());
-            }
-            continue;
-        }
-        consumer.store_offset_from_message(&message)?;
-        deadline = remaining.map(|_| Instant::now() + TIMEOUT);
-        if let Some(n) = &mut remaining {
-            *n -= 1;
-            if *n == 0 {
-                consumer.commit_consumer_state(CommitMode::Sync)?;
-                return Ok(());
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apache_avro::reader::datum::GenericDatumReader;
 
     #[test]
     fn avro_round_trip_uses_the_registered_id() -> Result<()> {
@@ -333,13 +216,10 @@ mod tests {
         let writer = GenericDatumWriter::builder(schema).build()?;
         let reader = GenericDatumReader::builder(schema).build()?;
         let payment = scenario.records(Limit::Default, 123).next().unwrap()?.value;
-        let mut bytes = encode(schema, &writer, 0x01020304, payment.clone())?;
+        let bytes = encode(schema, &writer, 0x01020304, payment.clone())?;
         assert_eq!(&bytes[..5], [0, 1, 2, 3, 4]);
-        assert_eq!(decode(&reader, 0x01020304, &bytes)?, payment);
-        assert!(decode(&reader, 1, &bytes).is_err());
-        assert!(decode(&reader, 0x01020304, &bytes[..4]).is_err());
-        bytes[0] = 1;
-        assert!(decode(&reader, 0x01020304, &bytes).is_err());
+        let decoded: Value = reader.read_value(&mut &bytes[5..])?.try_into()?;
+        assert_eq!(decoded, payment);
         Ok(())
     }
 }

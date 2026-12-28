@@ -150,10 +150,10 @@ fn offline_plans_match_the_trace_for_each_discovered_scenario() {
 fn invalid_or_conflicting_limits_never_start_a_run() {
     for args in [
         &["run", "--repeat", "--count", "2"][..],
-        &["consume", "--count", "0"],
+        &["run", "--count", "0"],
         &["run", "--count"],
         &["plan", "--repeat"],
-        &["consume", "--repeat"],
+        &["run", "checkout", "--with-consumer"],
         &["run", "payments", "--follow"],
         &["describe", "anything"],
     ] {
@@ -164,5 +164,24 @@ fn invalid_or_conflicting_limits_never_start_a_run() {
                 .unwrap()
                 .contains("KAFKA_BOOTSTRAP_SERVERS")
         );
+    }
+}
+
+#[test]
+fn broker_commands_only_produce_or_replay() {
+    let output = cli(&["describe"], &[]);
+    let contract: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut commands = contract["kafka"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|command| command.split_whitespace().next().unwrap())
+        .collect::<Vec<_>>();
+    commands.sort_unstable();
+    assert_eq!(commands, ["replay", "run"]);
+    for command in ["consume", "check"] {
+        let output = cli(&[command], &[]);
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unknown command"));
     }
 }

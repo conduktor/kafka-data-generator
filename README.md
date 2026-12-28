@@ -104,7 +104,7 @@ kafka-data-generator generate 10000 stock > fixtures.jsonl
 
 `plan traffic` returns the object above. Pass `-` as the scenario to read JSON from stdin. Use `generate` for raw values without delays and `preview` for replayable traces.
 
-- `run` sends one cycle. `consume` reads one record and commits the group offset. For multiple topics, each consumed line includes `topic`, `key` and `value`. Use `--count N` for an exact count, `run --repeat` or `consume --follow` for continuous traffic.
+- `run` sends one cycle. Use `--count N` for an exact count or `--repeat` for continuous traffic. `run` and `replay` write to Kafka without reading topics, joining a consumer group or committing offsets.
 - stdout carries JSON or JSONL. Diagnostics go to stderr. Check the exit status before using output. A failed run can leave a partial result.
 
 ## Connect to Kafka
@@ -133,17 +133,21 @@ Use `SSL` for TLS or `SASL_SSL` with `PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512`
 
 ## Run locally with Docker
 
+Preview the first order offline.
+
 ```sh
-docker run --rm conduktor/kafka-data-generator:0.3.0 preview traffic > spike.jsonl
+docker run --rm conduktor/kafka-data-generator:0.4.0 preview checkout | head -n 4
+```
+
+To run the same scenario against a local broker, start the bundled Compose stack.
+
+```sh
 git clone https://github.com/conduktor/kafka-data-generator.git
 cd kafka-data-generator
 docker compose up -d --wait
-docker compose run --rm --no-deps -T generator replay traffic < ../spike.jsonl
-docker compose run --rm --no-deps -T generator consume checkout --count 4
-docker compose down -v
 ```
 
-Compose starts Redpanda, Schema Registry and one producer running `checkout` continuously. The local `demo` topic mode uses three partitions, one replica and bounded retention.
+Compose starts Redpanda with Schema Registry and one producer running `checkout` continuously. The local `demo` topic mode uses three partitions, one replica and bounded retention. Run `docker compose down -v` to stop the demo and delete its local data.
 
 ## Contribute
 

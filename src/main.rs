@@ -28,8 +28,6 @@ Offline commands
 Kafka commands
   run [SCENARIO]             Produce one cycle. Add --count N or --repeat
   replay [SCENARIO]          Read preview JSONL from stdin and replay its timing
-  consume [SCENARIO]         Read one value. Add --count N or --follow
-  check [SCENARIO]           Read one new record per topic without committing offsets
 
 SCENARIO is payments (default), checkout, stock, traffic, benchmark, a JSON file or - for stdin.
 Offline output is deterministic. A count can span multiple cycles.
@@ -41,7 +39,6 @@ Set KAFKA_SASL_USERNAME and KAFKA_SASL_PASSWORD for SASL. For HTTPS Basic
 auth use KAFKA_SCHEMA_REGISTRY_USERNAME and KAFKA_SCHEMA_REGISTRY_PASSWORD.
 KAFKA_TOPIC_MODE: existing (default), create (broker defaults) or demo (local).
 Set KAFKA_AUTO_REGISTER_SCHEMAS=false to require a registered Avro schema.
-Override the consumer group with KAFKA_GROUP_ID.
 
 https://github.com/conduktor/kafka-data-generator";
 
@@ -111,9 +108,7 @@ fn describe() -> serde_json::Value {
         },
         "kafka": {
             "run [SCENARIO] [--count N | --repeat]": "one cycle by default, JSON delivery summary on completion",
-            "replay [NAME_OR_FILE]": "read JSONL trace on stdin, JSON delivery summary on completion",
-            "consume [SCENARIO] [--count N | --follow]": "JSONL, one record by default, includes topic and key for multiple outputs, commits group offsets",
-            "check [SCENARIO]": "one fresh record per topic without committing offsets"
+            "replay [NAME_OR_FILE]": "read JSONL trace on stdin, JSON delivery summary on completion"
         },
         "connection": {
             "brokers": "KAFKA_BOOTSTRAP_SERVERS",
@@ -150,7 +145,7 @@ fn run() -> Result<()> {
     };
     let name = if matches!(
         command.as_str(),
-        "run" | "consume" | "generate" | "preview" | "plan" | "replay" | "check" | "example"
+        "run" | "generate" | "preview" | "plan" | "replay" | "example"
     ) && args.peek().is_some_and(|arg| !arg.starts_with("--"))
     {
         args.next().unwrap()
@@ -159,8 +154,8 @@ fn run() -> Result<()> {
     };
     if let Some(flag) = args.next() {
         limit = match (command.as_str(), flag.as_str()) {
-            ("run", "--repeat") | ("consume", "--follow") => Limit::Continuous,
-            ("run" | "consume", "--count") => Limit::Count(count(args.next())?),
+            ("run", "--repeat") => Limit::Continuous,
+            ("run", "--count") => Limit::Count(count(args.next())?),
             _ => return Err("unexpected argument, see --help".into()),
         };
     }
@@ -184,8 +179,6 @@ fn run() -> Result<()> {
         }
         "replay" => kafka::replay(&load(&name)?, io::stdin().lock())?,
         "run" => kafka::produce(&load(&name)?, limit)?,
-        "consume" => kafka::consume(&load(&name)?, false, limit)?,
-        "check" => kafka::consume(&load(&name)?, true, limit)?,
         _ => return Err(format!("unknown command '{command}', see --help").into()),
     }
     Ok(())
