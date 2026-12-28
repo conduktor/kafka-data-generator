@@ -1,0 +1,25 @@
+{
+  "topic": "payments.transactions",
+  "key": "order_id",
+  "source": { "type": "payments" },
+  "encoding": {
+    "type": "avro",
+    "schema": {
+      "type": "record",
+      "namespace": "io.conduktor.demo",
+      "name": "PaymentAttempt",
+      "fields": [
+        { "name": "order_id", "type": "string" },
+        { "name": "email", "type": "string" },
+        { "name": "amount_cents", "type": "int" },
+        { "name": "currency", "type": "string" },
+        { "name": "attempt", "type": "int" },
+        { "name": "status", "type": "string" }
+      ]
+    }
+  },
+  "stages": [
+    { "shape": "constant", "seconds": 60, "rate": 2 }
+  ],
+  "repeat": true
+}

@@ -1,0 +1,17 @@
+{
+  "topic": "store.events",
+  "key": "session",
+  "encoding": { "type": "json" },
+  "source": {
+    "type": "templates",
+    "values": [
+      { "session": "session-{{cycle}}", "event": "view", "elapsed_ms": "{{elapsed_ms}}", "item": { "sku": "headphones" } },
+      { "session": "session-{{cycle}}", "event": "checkout", "elapsed_ms": "{{elapsed_ms}}", "amount_cents": 12900 }
+    ]
+  },
+  "stages": [
+    { "shape": "linear", "seconds": 5, "from": 0, "to": 10 },
+    { "shape": "bell", "seconds": 10, "base": 10, "peak": 100, "sigma": 1.5 },
+    { "shape": "linear", "seconds": 5, "from": 10, "to": 0 }
+  ]
+}

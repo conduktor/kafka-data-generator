@@ -1,0 +1,8 @@
+*
+!Cargo.lock
+!Cargo.toml
+!src/*.rs
+!scenarios/*.json
+!LICENSE
+!notices.sh
+!tests/*.rs

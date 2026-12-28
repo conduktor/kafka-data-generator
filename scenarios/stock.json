@@ -1,0 +1,27 @@
+{
+  "topic": "store.stock",
+  "key": "sku",
+  "encoding": {
+    "type": "avro",
+    "schema": {
+      "type": "record",
+      "name": "StockChange",
+      "namespace": "io.conduktor.demo",
+      "fields": [
+        { "name": "sku", "type": "string" },
+        { "name": "delta", "type": "int" },
+        { "name": "sequence", "type": "long" }
+      ]
+    }
+  },
+  "source": {
+    "type": "templates",
+    "values": [
+      { "sku": "sku-{{cycle}}", "delta": 10, "sequence": "{{seq}}" },
+      { "sku": "sku-{{cycle}}", "delta": -1, "sequence": "{{seq}}" }
+    ]
+  },
+  "stages": [
+    { "shape": "constant", "seconds": 2, "rate": 3 }
+  ]
+}
