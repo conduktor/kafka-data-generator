@@ -29,9 +29,9 @@ Kafka commands
   run [SCENARIO]             Produce one cycle. Add --count N or --repeat
   replay [SCENARIO]          Read preview JSONL from stdin and replay its timing
   consume [SCENARIO]         Read one value. Add --count N or --follow
-  check [SCENARIO]           Read one new record without committing offsets
+  check [SCENARIO]           Read one new record per topic without committing offsets
 
-SCENARIO is payments (default), stock, traffic, benchmark, a JSON file or - for stdin.
+SCENARIO is payments (default), checkout, stock, traffic, benchmark, a JSON file or - for stdin.
 Offline output is deterministic. A count can span multiple cycles.
 Put options after the scenario. Replay reserves stdin for trace records.
 Set KAFKA_BOOTSTRAP_SERVERS and, for Avro, KAFKA_SCHEMA_REGISTRY_URL.
@@ -48,6 +48,7 @@ https://github.com/conduktor/kafka-data-generator";
 fn example(name: &str) -> Option<&'static str> {
     match name {
         "payments" => Some(PAYMENTS),
+        "checkout" => Some(include_str!("../scenarios/checkout.json")),
         "traffic" => Some(include_str!("../scenarios/traffic.json")),
         "benchmark" => Some(include_str!("../scenarios/benchmark.json")),
         "stock" => Some(include_str!("../scenarios/stock.json")),
@@ -69,15 +70,16 @@ fn load(name: &str) -> Result<Scenario> {
 }
 
 fn offline(out: &mut impl Write, scenario: &Scenario, limit: Limit) -> Result<()> {
-    for (n, at) in schedule::deadlines(&scenario.stages, limit).enumerate() {
-        let value = scenario.value(n, 0, at);
+    for record in scenario.records(limit, 0) {
+        let scenario::Record { at, output, value } = record?;
+        let topic = &scenario.outputs[output];
         if let Limit::Count(_) = limit {
             writeln!(out, "{value}")?;
         } else {
             let event = Event {
                 at_ms: at.as_millis().try_into()?,
-                topic: scenario.topic.clone(),
-                key: scenario.key(&value)?,
+                topic: topic.topic.clone(),
+                key: topic.key(&value)?,
                 value,
             };
             writeln!(out, "{}", serde_json::to_string(&event)?)?;
@@ -89,22 +91,29 @@ fn offline(out: &mut impl Write, scenario: &Scenario, limit: Limit) -> Result<()
 fn describe() -> serde_json::Value {
     json!({
         "version": env!("CARGO_PKG_VERSION"),
-        "scenarios": ["payments", "stock", "traffic", "benchmark"],
+        "scenarios": ["payments", "checkout", "stock", "traffic", "benchmark"],
         "scenario_input": "name (payments by default), JSON file path, or - for stdin",
         "encodings": ["json", "avro"],
+        "correlation": {
+            "example": "example checkout",
+            "outputs": "ordered list of topics with a key field, encoding, optional when filter and optional value template",
+            "fields": "use {{source.field}} to reuse a typed field, or omit value for the full source",
+            "when": "match literal source fields by equality, e.g. {\"status\":\"APPROVED\"}",
+            "rate": "total Kafka records/s across outputs. --count can end within a group"
+        },
         "stage_examples": serde_json::from_str::<serde_json::Value>(include_str!("../scenarios/benchmark.json")).unwrap()["stages"],
         "seed": "optional u64 per stage for reproducible random arrivals with a fixed count",
         "offline": {
             "example [NAME]": "scenario JSON",
-            "plan [SCENARIO]": "validated topic, encoding, duration_ms and records per cycle",
+            "plan [SCENARIO]": "validate, report duration_ms and counts per topic for one cycle",
             "generate COUNT [SCENARIO]": "JSONL values without delays",
             "preview [SCENARIO]": "one cycle as JSONL with at_ms, topic, key and value"
         },
         "kafka": {
             "run [SCENARIO] [--count N | --repeat]": "one cycle by default, JSON delivery summary on completion",
             "replay [NAME_OR_FILE]": "read JSONL trace on stdin, JSON delivery summary on completion",
-            "consume [SCENARIO] [--count N | --follow]": "JSONL values, one by default, commits group offsets",
-            "check [SCENARIO]": "one fresh JSON value without committing any offsets"
+            "consume [SCENARIO] [--count N | --follow]": "JSONL, one record by default, includes topic and key for multiple outputs, commits group offsets",
+            "check [SCENARIO]": "one fresh record per topic without committing offsets"
         },
         "connection": {
             "brokers": "KAFKA_BOOTSTRAP_SERVERS",
@@ -167,7 +176,7 @@ fn run() -> Result<()> {
         "example" => write!(
             out,
             "{}",
-            example(&name).ok_or("expected payments, stock, traffic or benchmark")?
+            example(&name).ok_or("expected payments, checkout, stock, traffic or benchmark")?
         )?,
         "generate" | "preview" => offline(&mut out.lock(), &load(&name)?, limit)?,
         "replay" if name == "-" => {

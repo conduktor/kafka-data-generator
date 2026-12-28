@@ -5,4 +5,4 @@
 !scenarios/*.json
 !LICENSE
 !notices.sh
-!tests/*.rs
+!tests/**/*.rs

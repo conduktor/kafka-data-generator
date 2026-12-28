@@ -1,22 +1,38 @@
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use apache_avro::Schema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    Result,
+    Limit, Result,
     schedule::{self, Stage},
 };
 
 #[derive(Deserialize)]
+struct Spec {
+    source: Source,
+    stages: Vec<Stage>,
+    #[serde(flatten)]
+    routing: Routing,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Routing {
+    Single(Output),
+    Multiple { outputs: Vec<Output> },
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Scenario {
+pub struct Output {
     pub topic: String,
     key: String,
-    source: Source,
     encoding: Encoding,
-    pub stages: Vec<Stage>,
+    #[serde(default)]
+    when: BTreeMap<String, Value>,
+    value: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -30,11 +46,34 @@ enum Source {
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 enum Encoding {
     Json,
-    Avro { schema: Value },
+    Avro {
+        #[serde(deserialize_with = "parse_schema")]
+        schema: Box<Schema>,
+    },
 }
 
-// A trace keeps the routing information visible. Replay checks it against the
-// selected scenario so input cannot redirect writes to a different topic.
+fn parse_schema<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Box<Schema>, D::Error> {
+    Schema::parse(Value::deserialize(input)?)
+        .map(Box::new)
+        .map_err(serde::de::Error::custom)
+}
+
+pub struct Scenario {
+    pub outputs: Vec<Output>,
+    pub stages: Vec<Stage>,
+    source: Source,
+    // One period of the source, independent of the duration or rate profile.
+    routes: Vec<(usize, usize)>,
+}
+
+pub struct Record {
+    pub at: Duration,
+    pub output: usize,
+    pub value: Value,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Event {
@@ -45,68 +84,150 @@ pub struct Event {
 }
 
 impl Event {
-    pub fn read(line: &str, scenario: &Scenario, previous_ms: u64) -> Result<Self> {
+    pub fn read(line: &str, scenario: &Scenario, previous_ms: u64) -> Result<Record> {
         let event: Self = serde_json::from_str(line)?;
-        if event.topic != scenario.topic {
-            return Err(format!("expected topic {}", scenario.topic).into());
-        }
+        // A trace can only write to topics explicitly declared by the scenario.
+        let output = scenario.output_index(&event.topic)?;
         if event.at_ms < previous_ms {
             return Err("at_ms must be nondecreasing".into());
         }
-        if event.key != scenario.key(&event.value)? {
+        if event.key != scenario.outputs[output].key(&event.value)? {
             return Err("key does not match the configured field".into());
         }
-        Ok(event)
+        Ok(Record {
+            at: Duration::from_millis(event.at_ms),
+            output,
+            value: event.value,
+        })
     }
 }
 
 impl Scenario {
     pub fn parse(input: &str) -> Result<Self> {
-        let scenario: Self = serde_json::from_str(input)?;
-        schedule::validate(&scenario.stages)?;
-        let topic = &scenario.topic;
-        if topic.is_empty()
-            || topic.len() > 249
-            || topic == "."
-            || topic == ".."
-            || !topic
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-        {
-            return Err("invalid Kafka topic name".into());
-        }
-        let count = match &scenario.source {
-            Source::Payments => 6,
-            Source::Templates { values } if values.is_empty() => {
-                return Err("empty payload list".into());
-            }
-            Source::Templates { values } => values.len(),
+        let Spec {
+            source,
+            stages,
+            routing,
+        } = serde_json::from_str(input)?;
+        schedule::validate(&stages)?;
+        let outputs = match routing {
+            Routing::Single(output) => vec![output],
+            Routing::Multiple { outputs } => outputs,
         };
-        // Validate every template before touching either Kafka or Schema Registry.
-        let schema = scenario.schema()?;
-        for n in 0..count {
-            let value = scenario.value(n, 0, Duration::ZERO);
-            scenario.key(&value)?;
-            if let Some(schema) = &schema {
-                apache_avro::types::Value::try_from(value)?.resolve(schema)?;
+        if outputs.is_empty() || source.period() == 0 {
+            return Err("at least one output and one source value are required".into());
+        }
+        for (i, output) in outputs.iter().enumerate() {
+            let topic = &output.topic;
+            if topic.is_empty()
+                || topic.len() > 249
+                || topic == "."
+                || topic == ".."
+                || !topic
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            {
+                return Err(format!("invalid Kafka topic name '{topic}'").into());
+            }
+            if outputs[..i].iter().any(|o| &o.topic == topic) {
+                return Err(format!("duplicate output topic '{topic}'").into());
             }
         }
-        Ok(scenario)
+        let mut routes = Vec::new();
+        let mut used = vec![false; outputs.len()];
+        for row in 0..source.period() {
+            let sample = source.value(row, 0, Duration::ZERO);
+            for (i, output) in outputs.iter().enumerate() {
+                if !source.matches(row, &sample, &output.when)? {
+                    continue;
+                }
+                let value = output.project(&sample)?;
+                output.key(&value)?;
+                if let Some(schema) = output.schema() {
+                    apache_avro::types::Value::try_from(value)?.resolve(schema)?;
+                }
+                routes.push((row, i));
+                used[i] = true;
+            }
+        }
+        if let Some(i) = used.iter().position(|used| !used) {
+            return Err(format!("no source values match output '{}'", outputs[i].topic).into());
+        }
+        Ok(Self {
+            outputs,
+            stages,
+            source,
+            routes,
+        })
+    }
+
+    pub fn output_index(&self, topic: &str) -> Result<usize> {
+        self.outputs
+            .iter()
+            .position(|o| o.topic == topic)
+            .ok_or_else(|| {
+                if self.outputs.len() == 1 {
+                    format!("expected topic {}", self.outputs[0].topic).into()
+                } else {
+                    format!("undeclared topic '{topic}'").into()
+                }
+            })
+    }
+
+    pub fn records(&self, limit: Limit, run: u64) -> impl Iterator<Item = Result<Record>> {
+        let mut source = Value::Null;
+        let mut last = None;
+        schedule::deadlines(&self.stages, limit)
+            .enumerate()
+            .map(move |(n, at)| {
+                let (row, output) = self.routes[n % self.routes.len()];
+                let index = n / self.routes.len() * self.source.period() + row;
+                // Reuse the same source row, including its generated timestamp, across outputs.
+                if last != Some(index) {
+                    source = self.source.value(index, run, at);
+                    last = Some(index);
+                }
+                let value = self.outputs[output].project(&source)?;
+                Ok(Record { at, output, value })
+            })
     }
 
     pub fn plan(&self) -> Value {
         let (duration, records) = schedule::cycle(&self.stages);
-        json!({
-            "topic": self.topic, "key": self.key,
-            "encoding": match self.encoding { Encoding::Json => "json", Encoding::Avro {..} => "avro" },
-            "duration_ms": duration.as_millis(), "records": records
-        })
+        let period = self.routes.len() as u128;
+        let mut counts = vec![0u128; self.outputs.len()];
+        for (i, &(_, output)) in self.routes.iter().enumerate() {
+            counts[output] += records / period + u128::from((i as u128) < records % period);
+        }
+        let mut topics: Vec<_> = self.outputs.iter().zip(counts).map(|(o,count)| json!({
+            "topic": o.topic, "key": o.key, "records": count,
+            "encoding": match o.encoding { Encoding::Json => "json", Encoding::Avro {..} => "avro" }
+        })).collect();
+        let mut plan = if topics.len() == 1 {
+            topics.remove(0)
+        } else {
+            json!({"topics":topics, "records":records})
+        };
+        plan["duration_ms"] = json!(duration.as_millis());
+        plan
     }
+}
 
-    pub fn schema(&self) -> Result<Option<Schema>> {
+impl Output {
+    fn project(&self, source: &Value) -> Result<Value> {
+        match &self.value {
+            None => Ok(source.clone()),
+            Some(template) => {
+                let mut value = template.clone();
+                project(&mut value, source)?;
+                Ok(value)
+            }
+        }
+    }
+    pub fn schema(&self) -> Option<&Schema> {
         match &self.encoding {
-            Encoding::Json => Ok(None),
-            Encoding::Avro { schema } => Ok(Some(Schema::parse(schema.clone())?)),
+            Encoding::Json => None,
+            Encoding::Avro { schema } => Some(schema),
         }
     }
 
@@ -117,9 +238,39 @@ impl Scenario {
             _ => Err(format!("missing string or numeric key field '{}'", self.key).into()),
         }
     }
+}
 
+impl Source {
+    fn period(&self) -> usize {
+        match self {
+            Self::Payments => 6,
+            Self::Templates { values } => values.len(),
+        }
+    }
+
+    // Conditions must be invariant across repetitions so the offline plan can
+    // count records exactly without generating the entire benchmark.
+    fn matches(&self, row: usize, sample: &Value, when: &BTreeMap<String, Value>) -> Result<bool> {
+        let mut matches = true;
+        for (field, expected) in when {
+            let actual = sample
+                .get(field)
+                .ok_or_else(|| format!("missing condition field '{field}'"))?;
+            let fixed = match self {
+                Self::Payments => matches!(field.as_str(), "attempt" | "status"),
+                Self::Templates { values } => !values[row][field]
+                    .as_str()
+                    .is_some_and(|s| s.contains("{{")),
+            };
+            if !fixed || actual.is_array() || actual.is_object() {
+                return Err(format!("condition '{field}' must use a literal scalar field").into());
+            }
+            matches &= actual == expected;
+        }
+        Ok(matches)
+    }
     pub fn value(&self, n: usize, run: u64, elapsed: Duration) -> Value {
-        match &self.source {
+        match self {
             Source::Payments => payment(n, run),
             Source::Templates { values } => {
                 let mut value = values[n % values.len()].clone();
@@ -136,6 +287,50 @@ impl Scenario {
             }
         }
     }
+}
+
+// Full-field references retain the source type. Inline references form strings.
+fn project(value: &mut Value, source: &Value) -> Result<()> {
+    match value {
+        Value::Object(map) => {
+            for child in map.values_mut() {
+                project(child, source)?;
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                project(child, source)?;
+            }
+        }
+        Value::String(s) if s.contains("{{") => {
+            let mut rest = s.as_str();
+            let mut out = String::new();
+            while let Some((prefix, token)) = rest.split_once("{{") {
+                let (name, suffix) = token.split_once("}}").ok_or("unclosed source reference")?;
+                let field = name
+                    .strip_prefix("source.")
+                    .ok_or("output references must use {{source.field}}")?;
+                let v = source
+                    .get(field)
+                    .ok_or_else(|| format!("unknown source field '{field}'"))?;
+                if rest.len() == s.len() && prefix.is_empty() && suffix.is_empty() {
+                    *value = v.clone();
+                    return Ok(());
+                }
+                out.push_str(prefix);
+                match v {
+                    Value::String(text) => out.push_str(text),
+                    Value::Bool(_) | Value::Number(_) => out.push_str(&v.to_string()),
+                    _ => return Err(format!("cannot interpolate '{field}' into a string").into()),
+                }
+                rest = suffix;
+            }
+            out.push_str(rest);
+            *s = out;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn render(value: &mut Value, vars: &[(&str, u64)]) {
@@ -197,7 +392,7 @@ mod tests {
     fn replay_checks_the_topic_key_and_clock() -> Result<()> {
         let scenario = Scenario::parse(include_str!("../scenarios/traffic.json"))?;
         let row = r#"{"topic":"store.events","key":"a","at_ms":12,"value":{"session":"a"}}"#;
-        assert_eq!(Event::read(row, &scenario, 12)?.at_ms, 12);
+        assert_eq!(Event::read(row, &scenario, 12)?.at.as_millis(), 12);
         assert!(Event::read(row, &scenario, 13).is_err());
         assert!(Event::read(&row.replace("store.events", "another.topic"), &scenario, 0).is_err());
         assert!(
@@ -215,7 +410,7 @@ mod tests {
     fn custom_avro_checks_every_template_before_publishing() -> Result<()> {
         let input = include_str!("../scenarios/stock.json");
         let scenario = Scenario::parse(input)?;
-        let value = scenario.value(3, 0, Duration::ZERO);
+        let value = scenario.source.value(3, 0, Duration::ZERO);
         assert_eq!(value, json!({"sku":"sku-1", "delta":-1, "sequence":3}));
         assert!(Scenario::parse(&input.replace("-1,", "false,")).is_err());
         assert!(Scenario::parse(&input.replace(r#""key": "sku""#, r#""key": "missing""#)).is_err());
@@ -225,13 +420,13 @@ mod tests {
     #[test]
     fn templates_preserve_types_and_correlate_events() -> Result<()> {
         let s = Scenario::parse(include_str!("../scenarios/traffic.json"))?;
-        let a = s.value(2, 0, Duration::from_millis(15));
-        let b = s.value(3, 0, Duration::from_millis(35));
+        let a = s.source.value(2, 0, Duration::from_millis(15));
+        let b = s.source.value(3, 0, Duration::from_millis(35));
         assert_eq!(a["elapsed_ms"], 15);
         assert_eq!(b["event"], "checkout");
-        assert_eq!(s.key(&a)?, "session-1");
-        assert_eq!(s.key(&a)?, s.key(&b)?);
-        assert!(s.schema()?.is_none());
+        assert_eq!(s.outputs[0].key(&a)?, "session-1");
+        assert_eq!(s.outputs[0].key(&a)?, s.outputs[0].key(&b)?);
+        assert!(s.outputs[0].schema().is_none());
         Ok(())
     }
 }

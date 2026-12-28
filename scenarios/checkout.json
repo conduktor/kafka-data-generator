@@ -1,0 +1,51 @@
+{
+  "source": { "type": "payments" },
+  "outputs": [
+    {
+      "topic": "orders.created",
+      "key": "order_id",
+      "encoding": { "type": "json" },
+      "when": { "attempt": 1 },
+      "value": {
+        "order_id": "{{source.order_id}}",
+        "amount_cents": "{{source.amount_cents}}",
+        "currency": "{{source.currency}}",
+        "email": "{{source.email}}"
+      }
+    },
+    {
+      "topic": "payments.transactions",
+      "key": "order_id",
+      "encoding": {
+        "type": "avro",
+        "schema": {
+          "type": "record",
+          "namespace": "io.conduktor.demo",
+          "name": "PaymentAttempt",
+          "fields": [
+            { "name": "order_id", "type": "string" },
+            { "name": "email", "type": "string" },
+            { "name": "amount_cents", "type": "int" },
+            { "name": "currency", "type": "string" },
+            { "name": "attempt", "type": "int" },
+            { "name": "status", "type": "string" }
+          ]
+        }
+      }
+    },
+    {
+      "topic": "shipments.dispatched",
+      "key": "order_id",
+      "encoding": { "type": "json" },
+      "when": { "status": "APPROVED" },
+      "value": {
+        "order_id": "{{source.order_id}}",
+        "shipment_id": "shipment-{{source.order_id}}",
+        "payment_attempt": "{{source.attempt}}"
+      }
+    }
+  ],
+  "stages": [
+    { "shape": "constant", "seconds": 60, "rate": 4 }
+  ]
+}

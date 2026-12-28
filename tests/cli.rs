@@ -1,21 +1,7 @@
+use std::process::Command;
+mod common;
+use common::cli;
 use serde_json::Value;
-use std::{
-    io::Write,
-    process::{Command, Output, Stdio},
-};
-
-fn cli(args: &[&str], stdin: &[u8]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kafka-data-generator"))
-        .args(args)
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(stdin).unwrap();
-    child.wait_with_output().unwrap()
-}
 
 #[test]
 fn generated_jsonl_is_deterministic_and_can_span_cycles() {
@@ -33,7 +19,7 @@ fn generated_jsonl_is_deterministic_and_can_span_cycles() {
 
 #[test]
 fn offline_examples_round_trip_through_stdin() {
-    for name in ["payments", "stock", "traffic"] {
+    for name in ["payments", "stock", "traffic", "checkout"] {
         let example = cli(&["example", name], &[]);
         let preview = cli(&["preview", "-"], &example.stdout);
         assert!(preview.status.success() && preview.stderr.is_empty());
@@ -142,7 +128,16 @@ fn offline_plans_match_the_trace_for_each_discovered_scenario() {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(plan["records"], events.len());
-        assert!(events.iter().all(|e| e["topic"] == plan["topic"]));
+        if let Some(topics) = plan["topics"].as_array() {
+            for t in topics {
+                assert_eq!(
+                    t["records"],
+                    events.iter().filter(|e| e["topic"] == t["topic"]).count()
+                );
+            }
+        } else {
+            assert!(events.iter().all(|e| e["topic"] == plan["topic"]));
+        }
         assert!(events.last().unwrap()["at_ms"].as_u64() <= plan["duration_ms"].as_u64());
         if name == "traffic" {
             assert_eq!(plan["records"], 488);

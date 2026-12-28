@@ -1,6 +1,6 @@
 # Kafka Data Generator
 
-Build reproducible Kafka benchmarks from rate profiles. Generate JSONL offline, stream JSON or Avro to Kafka, or replay the same keys, payloads and timing against different consumers.
+Build reproducible Kafka benchmarks from rate profiles. Generate JSONL offline, stream correlated JSON and Avro records across topics, or replay the same keys, payloads and timing against different consumers.
 
 ![Constant rate, linear ramp, staircase, periodic bursts, sine wave, exponential ramp, Gaussian peak and seeded arrivals.](assets/profiles.svg)
 
@@ -52,13 +52,43 @@ kafka-data-generator run workload.json
 
 The result reports acknowledged records, elapsed time and maximum send delay relative to the schedule. Measure consumer lag and end-to-end latency separately.
 
-## Model related events
+## Correlate records across Kafka topics
 
-- [**traffic**](scenarios/traffic.json) sends JSON views and checkouts to `store.events`. Both templates use `"session-{{cycle}}"` as the key. Each pair gets a new session ID.
-- [**payments**](scenarios/payments.json) writes Avro to `payments.transactions` at two records/s. Every fifth order produces two attempts with the same `order_id`.
-- [**stock**](scenarios/stock.json) uses a second Avro schema. Each SKU gets two stock deltas and each record gets its own sequence number via `{{seq}}`.
+The [checkout scenario](scenarios/checkout.json) publishes 75 orders, 90 payment attempts and 75 shipments per minute. Each order keeps its Kafka key across all three topics. One order in five needs a payment retry. Only the successful attempt triggers a shipment.
 
-Each scenario targets one topic. Cross-topic relationships such as orders → payments → shipments are [open for discussion](https://github.com/conduktor/kafka-data-generator/issues/new).
+```sh
+kafka-data-generator plan checkout
+kafka-data-generator preview checkout | head -n 4
+```
+
+The first four JSONL records describe one order. Times are relative to the start of the run.
+
+```text
+ 250 ms   orders.created         order-0-0   JSON   amount_cents=500
+ 500 ms   payments.transactions  order-0-0   Avro   DECLINED   attempt 1
+ 750 ms   payments.transactions  order-0-0   Avro   APPROVED   attempt 2
+1000 ms   shipments.dispatched   order-0-0   JSON   shipment-order-0-0
+```
+
+For a custom scenario, start with `example checkout`. One source row feeds an ordered list of `outputs`. Each output picks its own topic, key field and encoding. Omit `value` to send the full row, or project fields with `{{source.field}}`. A full-field reference preserves its JSON type.
+
+For example, this output routes only approved payments to a shipment topic.
+
+```json
+{
+  "topic": "shipments.dispatched",
+  "key": "order_id",
+  "encoding": { "type": "json" },
+  "when": { "status": "APPROVED" },
+  "value": {
+    "order_id": "{{source.order_id}}",
+    "shipment_id": "shipment-{{source.order_id}}",
+    "payment_attempt": "{{source.attempt}}"
+  }
+}
+```
+
+Use `when` for equality on literal fields in [template rows](scenarios/stock.json), or on `attempt` and `status` in [payments](scenarios/payments.json). This lets `plan` count records per topic offline. Rates and limits count records across all topics. A count can stop mid-order. Kafka guarantees ordering within a partition only. Use the key to correlate records across topics.
 
 ## Automate with a CLI or an agent
 
@@ -74,7 +104,7 @@ kafka-data-generator generate 10000 stock > fixtures.jsonl
 
 `plan traffic` returns the object above. Pass `-` as the scenario to read JSON from stdin. Use `generate` for raw values without delays and `preview` for replayable traces.
 
-- `run` sends one cycle. `consume` reads one record and commits the group offset. Use `--count N` for an exact count, `run --repeat` or `consume --follow` for continuous traffic.
+- `run` sends one cycle. `consume` reads one record and commits the group offset. For multiple topics, each consumed line includes `topic`, `key` and `value`. Use `--count N` for an exact count, `run --repeat` or `consume --follow` for continuous traffic.
 - stdout carries JSON or JSONL. Diagnostics go to stderr. Check the exit status before using output. A failed run can leave a partial result.
 
 ## Connect to Kafka
@@ -104,16 +134,16 @@ Use `SSL` for TLS or `SASL_SSL` with `PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512`
 ## Run locally with Docker
 
 ```sh
-docker run --rm conduktor/kafka-data-generator:0.2.0 preview traffic > spike.jsonl
+docker run --rm conduktor/kafka-data-generator:0.3.0 preview traffic > spike.jsonl
 git clone https://github.com/conduktor/kafka-data-generator.git
 cd kafka-data-generator
 docker compose up -d --wait
-docker compose run --rm --no-deps -T payments replay traffic < ../spike.jsonl
-docker compose run --rm --no-deps -T payments consume --count 4
+docker compose run --rm --no-deps -T generator replay traffic < ../spike.jsonl
+docker compose run --rm --no-deps -T generator consume checkout --count 4
 docker compose down -v
 ```
 
-Compose starts Redpanda, Schema Registry and a continuous Avro producer. The local `demo` topic mode uses three partitions, one replica and bounded retention.
+Compose starts Redpanda, Schema Registry and one producer running `checkout` continuously. The local `demo` topic mode uses three partitions, one replica and bounded retention.
 
 ## Contribute
 

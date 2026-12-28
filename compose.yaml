@@ -19,9 +19,9 @@ services:
       timeout: 4s
       retries: 20
 
-  payments:
-    image: ${DATAGEN_IMAGE:-conduktor/kafka-data-generator:0.2.0}
-    command: ["run", "--repeat"]
+  generator:
+    image: ${DATAGEN_IMAGE:-conduktor/kafka-data-generator:0.3.0}
+    command: ["run", "checkout", "--repeat"]
     environment:
       KAFKA_TOPIC_MODE: demo
       KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
@@ -30,7 +30,7 @@ services:
       redpanda: {condition: service_healthy}
     restart: on-failure:3
     healthcheck:
-      test: ["CMD", "/datagen", "check"]
+      test: ["CMD", "/datagen", "check", "checkout"]
       start_period: 15s
       start_interval: 2s
       interval: 30s
