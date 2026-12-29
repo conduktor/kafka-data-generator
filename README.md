@@ -15,8 +15,6 @@ These are open workloads. The schedule sets the target rate independently of con
 
 [Linux binaries](https://github.com/conduktor/kafka-data-generator/releases) · [Docker image](https://hub.docker.com/r/conduktor/kafka-data-generator) · [CI](https://github.com/conduktor/kafka-data-generator/actions/workflows/ci.yml) · [Apache 2.0](LICENSE)
 
-For schema sampling, key distributions, lifecycle events and ACK percentiles, build this checkout with `cargo build --release --locked` and use `target/release/kafka-data-generator`. The 0.5.0 image predates these features.
-
 ## Compose a traffic spike
 
 ![Target produce rate over 20 seconds. A linear ramp reaches 10 records/s, a Gaussian peak reaches 100 records/s at 10 seconds, then the rate falls to zero.](assets/traffic.svg)
@@ -178,7 +176,7 @@ Use `SSL` for TLS or `SASL_SSL` with `PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512`
 Preview the first order offline.
 
 ```sh
-docker run --rm conduktor/kafka-data-generator:0.5.0 preview checkout | head -n 4
+docker run --rm conduktor/kafka-data-generator:0.6.0 preview checkout | head -n 4
 ```
 
 To run the same scenario against a local broker, start the bundled Compose stack.
