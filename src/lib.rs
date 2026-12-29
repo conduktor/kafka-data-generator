@@ -1,7 +1,10 @@
 mod connection;
+mod distribution;
 pub mod kafka;
+mod metrics;
 pub mod scenario;
 mod schedule;
+pub mod schema;
 
 use std::num::NonZeroUsize;
 

@@ -1,0 +1,41 @@
+{
+  "source": {
+    "type": "lifecycle",
+    "seed": 42,
+    "vars": {
+      "customer": { "type": "uniform", "cardinality": 1000 }
+    },
+    "steps": [
+      {
+        "value": {
+          "order_id": "order-{{entity}}", "customer_id": "{{var.customer}}",
+          "state": "CREATED", "event_ms": "{{event_ms}}"
+        }
+      },
+      {
+        "after_ms": 100, "delay_ms": 600, "duplicates": 1,
+        "value": {
+          "order_id": "order-{{entity}}", "customer_id": "{{var.customer}}",
+          "state": "PAID", "event_ms": "{{event_ms}}"
+        }
+      },
+      {
+        "after_ms": 300,
+        "value": {
+          "order_id": "order-{{entity}}", "customer_id": "{{var.customer}}",
+          "state": "SHIPPED", "event_ms": "{{event_ms}}"
+        }
+      }
+    ]
+  },
+  "outputs": [
+    { "topic": "orders.events", "key": "order_id", "encoding": { "type": "json" } },
+    {
+      "topic": "payments.captured", "key": "order_id", "encoding": { "type": "json" },
+      "when": { "state": "PAID" }
+    }
+  ],
+  "stages": [
+    { "shape": "constant", "seconds": 5, "rate": 4 }
+  ]
+}

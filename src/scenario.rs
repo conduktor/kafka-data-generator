@@ -1,12 +1,20 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap},
+    sync::Arc,
+    time::Duration,
+};
 
 use apache_avro::Schema;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
     Limit, Result,
+    distribution::Variables,
     schedule::{self, Stage},
+    schema::Generator,
 };
 
 #[derive(Deserialize)]
@@ -30,6 +38,7 @@ pub struct Output {
     pub topic: String,
     key: String,
     encoding: Encoding,
+    pad_to_bytes: Option<usize>,
     #[serde(default)]
     when: BTreeMap<String, Value>,
     #[serde(default)]
@@ -43,19 +52,76 @@ pub struct Output {
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 enum Source {
     Payments,
-    Templates { values: Vec<Value> },
+    Schema {
+        #[serde(default)]
+        seed: u64,
+        schema: Option<Value>,
+        #[serde(skip)]
+        generator: Option<Arc<Generator>>,
+    },
+    Templates {
+        values: Vec<Value>,
+        #[serde(default)]
+        seed: u64,
+        #[serde(default)]
+        vars: Variables,
+    },
+    Lifecycle {
+        steps: Vec<Step>,
+        #[serde(default)]
+        seed: u64,
+        #[serde(default)]
+        vars: Variables,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Step {
+    value: Value,
+    #[serde(default)]
+    after_ms: u32,
+    #[serde(default)]
+    delay_ms: u32,
+    #[serde(default)]
+    duplicates: u16,
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 enum Encoding {
     Json,
+    Protobuf(Proto),
     Avro {
         #[serde(deserialize_with = "parse_schema")]
         schema: Box<Schema>,
         #[serde(default, deserialize_with = "parse_revisions")]
         revisions: Vec<Schema>,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Descriptor {
+    descriptor: String,
+    message: String,
+}
+
+#[derive(Deserialize)]
+#[serde(try_from = "Descriptor")]
+struct Proto(Arc<Generator>);
+
+impl TryFrom<Descriptor> for Proto {
+    type Error = Box<dyn std::error::Error>;
+
+    fn try_from(spec: Descriptor) -> Result<Self> {
+        let bytes = STANDARD.decode(spec.descriptor)?;
+        Ok(Self(Arc::new(Generator::parse(
+            "protobuf",
+            &bytes,
+            Some(&spec.message),
+        )?)))
+    }
 }
 
 fn parse_schema<'de, D: serde::Deserializer<'de>>(
@@ -82,7 +148,16 @@ pub struct Scenario {
     pub stages: Vec<Stage>,
     source: Source,
     // One period of the source, independent of the duration or rate profile.
-    routes: Vec<(usize, usize, bool)>,
+    routes: Vec<Route>,
+    tail: Duration,
+}
+
+struct Route {
+    row: usize,
+    output: usize,
+    tombstone: bool,
+    offset: Duration,
+    copies: usize,
 }
 
 pub struct Record {
@@ -144,7 +219,7 @@ impl TryFrom<Spec> for Scenario {
     type Error = Box<dyn std::error::Error>;
     fn try_from(spec: Spec) -> Result<Self> {
         let Spec {
-            source,
+            mut source,
             stages,
             routing,
         } = spec;
@@ -159,6 +234,14 @@ impl TryFrom<Spec> for Scenario {
         for (i, output) in outputs.iter().enumerate() {
             let topic = &output.topic;
             validate_topic(topic)?;
+            if let Some(size) = output.pad_to_bytes
+                && (!output.is_json()
+                    || output.key == "padding"
+                    || !(1..=crate::distribution::MAX_BYTES).contains(&size)
+                    || matches!(source, Source::Schema { .. }))
+            {
+                return Err("pad_to_bytes needs a JSON template, a key other than padding and a size from 1 to 1048576".into());
+            }
             if !output.compact && !output.tombstone_when.is_empty() {
                 return Err(format!("tombstone_when on '{topic}' requires compact").into());
             }
@@ -166,35 +249,103 @@ impl TryFrom<Spec> for Scenario {
                 return Err(format!("duplicate output topic '{topic}'").into());
             }
         }
+        if let Source::Schema {
+            schema, generator, ..
+        } = &mut source
+        {
+            // The writer schema is also the data source. Keep a single copy in the scenario.
+            let [output] = outputs.as_slice() else {
+                return Err("schema sources require a single output".into());
+            };
+            if output.value.is_some() {
+                return Err("schema sources write the full generated value".into());
+            }
+            let compiled = match (&output.encoding, schema.take()) {
+                (Encoding::Json, Some(schema)) => Arc::new(Generator::parse(
+                    "json-schema",
+                    &serde_json::to_vec(&schema)?,
+                    None,
+                )?),
+                (Encoding::Avro { schema, revisions }, None) if revisions.is_empty() => Arc::new(
+                    Generator::parse("avro", &serde_json::to_vec(schema)?, None)?,
+                ),
+                (Encoding::Protobuf(proto), None) => proto.0.clone(),
+                _ => {
+                    return Err(
+                        "supply source.schema for JSON, or one writer schema for Avro or Protobuf"
+                            .into(),
+                    );
+                }
+            };
+            if !compiled.supports_key(&output.key) {
+                return Err(format!(
+                    "'{}' must always be a nonempty string or numeric key",
+                    output.key
+                )
+                .into());
+            }
+            *generator = Some(compiled);
+        }
         let mut routes = Vec::new();
         let mut used = vec![false; outputs.len()];
+        let mut event_time = Duration::ZERO;
+        let mut tail = Duration::ZERO;
         for row in 0..source.period() {
-            let sample = source.value(row, 0, Duration::ZERO);
+            let (offset, copies) = if let Source::Lifecycle { steps, .. } = &source {
+                let step = &steps[row];
+                event_time += Duration::from_millis(step.after_ms.into());
+                (
+                    event_time + Duration::from_millis(step.delay_ms.into()),
+                    usize::from(step.duplicates) + 1,
+                )
+            } else {
+                (Duration::ZERO, 1)
+            };
+            let sample = source.value(row, 0, offset)?;
             for (i, output) in outputs.iter().enumerate() {
                 if !source.matches(row, &sample, &output.when)? {
                     continue;
                 }
-                let value = output.project(&sample)?;
+                let value = output.project(&sample, row)?;
                 output.key(&value)?;
                 let tombstone = !output.tombstone_when.is_empty()
                     && source.matches(row, &sample, &output.tombstone_when)?;
                 if !tombstone {
+                    output.encode_protobuf(&value)?;
                     for schema in output.schemas() {
                         apache_avro::types::Value::try_from(value.clone())?.resolve(schema)?;
                     }
                 }
-                routes.push((row, i, tombstone));
+                routes.push(Route {
+                    row,
+                    output: i,
+                    tombstone,
+                    offset,
+                    copies,
+                });
+                tail = tail.max(offset);
                 used[i] = true;
             }
         }
         if let Some(i) = used.iter().position(|used| !used) {
             return Err(format!("no source values match output '{}'", outputs[i].topic).into());
         }
+        if matches!(source, Source::Lifecycle { .. }) {
+            let (duration, entities) = schedule::cycle(&stages);
+            let copies: u128 = routes.iter().map(|r| r.copies as u128).sum();
+            if entities * copies > u128::from(u64::MAX)
+                || entities * source.period() as u128 > usize::MAX as u128
+                || (duration + tail).as_millis() > u128::from(u64::MAX)
+            {
+                return Err("lifecycle exceeds the supported record count or duration".into());
+            }
+        }
         Ok(Self {
             outputs,
             stages,
             source,
             routes,
+            tail,
         })
     }
 }
@@ -217,42 +368,97 @@ impl Scenario {
             })
     }
 
+    pub fn duration(&self) -> Duration {
+        schedule::cycle(&self.stages).0 + self.tail
+    }
+
+    // Each route is a shifted copy of the entity-start schedule. Merge its
+    // next delivery only, even for long delays and high entity arrival rates.
+    fn lifecycle(&self, limit: Limit) -> impl Iterator<Item = (Duration, usize, usize)> {
+        let mut pending = BinaryHeap::new();
+        let mut streams = Vec::with_capacity(self.routes.len());
+        let period = self.source.period();
+        for (i, route) in self.routes.iter().enumerate() {
+            let mut stream = schedule::deadlines_with_tail(&self.stages, limit, self.tail)
+                .enumerate()
+                .flat_map(move |(entity, start)| {
+                    let index = entity * period + route.row;
+                    std::iter::repeat_n((start + route.offset, index, i), route.copies)
+                });
+            if let Some(next) = stream.next() {
+                pending.push(Reverse(next));
+            }
+            streams.push(stream);
+        }
+        let max = match limit {
+            Limit::Count(n) => n.get(),
+            _ => usize::MAX,
+        };
+        std::iter::from_fn(move || {
+            let Reverse(next) = pending.pop()?;
+            if let Some(following) = streams[next.2].next() {
+                pending.push(Reverse(following));
+            }
+            Some(next)
+        })
+        .take(max)
+    }
+
     pub fn records(&self, limit: Limit, run: u64) -> impl Iterator<Item = Result<Record>> {
         let mut source = Value::Null;
         let mut last = None;
-        schedule::deadlines(&self.stages, limit)
-            .enumerate()
-            .map(move |(n, at)| {
-                let (row, output, tombstone) = self.routes[n % self.routes.len()];
-                let index = n / self.routes.len() * self.source.period() + row;
-                // Reuse the same source row, including its generated timestamp, across outputs.
-                if last != Some(index) {
-                    source = self.source.value(index, run, at);
-                    last = Some(index);
-                }
-                let value = self.outputs[output].project(&source)?;
-                let key = self.outputs[output].key(&value)?;
-                Ok(Record {
-                    at,
-                    output,
-                    key,
-                    value: if tombstone { Value::Null } else { value },
-                })
+        let mut lifecycle =
+            matches!(self.source, Source::Lifecycle { .. }).then(|| self.lifecycle(limit));
+        let mut schedule = schedule::deadlines(&self.stages, limit).enumerate();
+        std::iter::from_fn(move || match &mut lifecycle {
+            Some(events) => events.next(),
+            None => schedule.next().map(|(n, at)| {
+                let route = n % self.routes.len();
+                let index = n / self.routes.len() * self.source.period() + self.routes[route].row;
+                (at, index, route)
+            }),
+        })
+        .map(move |(at, index, route)| {
+            let Route {
+                output, tombstone, ..
+            } = self.routes[route];
+            // Reuse the same source row, including its generated timestamp, across outputs.
+            if last != Some(index) {
+                source = self.source.value(index, run, at)?;
+                last = Some(index);
+            }
+            let value = self.outputs[output].project(&source, index)?;
+            let key = self.outputs[output].key(&value)?;
+            Ok(Record {
+                at,
+                output,
+                key,
+                value: if tombstone { Value::Null } else { value },
             })
+        })
     }
 
     pub fn plan(&self) -> Value {
-        let (duration, records) = schedule::cycle(&self.stages);
+        let (duration, starts) = schedule::cycle(&self.stages);
+        let lifecycle = matches!(self.source, Source::Lifecycle { .. });
         let period = self.routes.len() as u128;
         let mut counts = vec![0u128; self.outputs.len()];
-        for (i, &(_, output, _)) in self.routes.iter().enumerate() {
-            counts[output] += records / period + u128::from((i as u128) < records % period);
+        for (i, route) in self.routes.iter().enumerate() {
+            counts[route.output] += if lifecycle {
+                starts * route.copies as u128
+            } else {
+                starts / period + u128::from((i as u128) < starts % period)
+            };
         }
+        let records: u128 = counts.iter().sum();
         let mut topics: Vec<_> = self.outputs.iter().zip(counts).map(|(o,count)| json!({
             "topic": o.topic, "key": o.key, "records": count,
-            "encoding": match o.encoding { Encoding::Json => "json", Encoding::Avro {..} => "avro" }
+            "encoding": match o.encoding { Encoding::Json => "json", Encoding::Avro {..} => "avro", Encoding::Protobuf(_) => "protobuf" }
         })).collect();
         for (topic, output) in topics.iter_mut().zip(&self.outputs) {
+            if let Some(size) = output.pad_to_bytes {
+                topic["pad_to_bytes"] = json!(size);
+            }
             if output.compact {
                 topic["compact"] = json!(true);
             }
@@ -269,25 +475,58 @@ impl Scenario {
         } else {
             json!({"topics":topics, "records":records})
         };
-        plan["duration_ms"] = json!(duration.as_millis());
+        plan["duration_ms"] = json!((duration + self.tail).as_millis());
+        if lifecycle {
+            plan["entities"] = json!(starts);
+        }
         plan
     }
 }
 
 impl Output {
-    fn project(&self, source: &Value) -> Result<Value> {
-        match &self.value {
-            None => Ok(source.clone()),
+    pub fn is_json(&self) -> bool {
+        matches!(self.encoding, Encoding::Json)
+    }
+
+    pub fn encode_protobuf(&self, value: &Value) -> Result<Option<Vec<u8>>> {
+        match &self.encoding {
+            Encoding::Protobuf(encoder) => encoder.0.encode_protobuf(value).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    fn project(&self, source: &Value, index: usize) -> Result<Value> {
+        let mut value = match &self.value {
+            None => source.clone(),
             Some(template) => {
                 let mut value = template.clone();
                 project(&mut value, source)?;
-                Ok(value)
+                value
             }
+        };
+        if let Some(size) = self.pad_to_bytes {
+            let object = value
+                .as_object_mut()
+                .ok_or("pad_to_bytes requires a JSON object")?;
+            if object
+                .insert("padding".into(), Value::String(String::new()))
+                .is_some()
+            {
+                return Err("pad_to_bytes reserves the padding field".into());
+            }
+            let used = serde_json::to_vec(&value)?.len();
+            let remaining = size
+                .checked_sub(used)
+                .ok_or_else(|| format!("JSON value needs {used} bytes, pad_to_bytes is {size}"))?;
+            let mut rng = fastrand::Rng::with_seed(index as u64);
+            value["padding"] = crate::distribution::ascii(&mut rng, remaining)?.into();
         }
+        Ok(value)
     }
+
     pub fn schemas(&self) -> impl Iterator<Item = &Schema> {
         let (first, rest): (Option<&Schema>, &[Schema]) = match &self.encoding {
-            Encoding::Json => (None, &[]),
+            Encoding::Json | Encoding::Protobuf(_) => (None, &[]),
             Encoding::Avro { schema, revisions } => (Some(schema), revisions),
         };
         first.into_iter().chain(rest)
@@ -306,7 +545,9 @@ impl Source {
     fn period(&self) -> usize {
         match self {
             Self::Payments => 6,
-            Self::Templates { values } => values.len(),
+            Self::Schema { .. } => 1,
+            Self::Templates { values, .. } => values.len(),
+            Self::Lifecycle { steps, .. } => steps.len(),
         }
     }
 
@@ -319,8 +560,12 @@ impl Source {
                 .get(field)
                 .ok_or_else(|| format!("missing condition field '{field}'"))?;
             let fixed = match self {
+                Self::Schema { .. } => false,
                 Self::Payments => matches!(field.as_str(), "attempt" | "status"),
-                Self::Templates { values } => !values[row][field]
+                Self::Templates { values, .. } => !values[row][field]
+                    .as_str()
+                    .is_some_and(|s| s.contains("{{")),
+                Self::Lifecycle { steps, .. } => !steps[row].value[field]
                     .as_str()
                     .is_some_and(|s| s.contains("{{")),
             };
@@ -331,37 +576,68 @@ impl Source {
         }
         Ok(matches)
     }
-    pub fn value(&self, n: usize, run: u64, elapsed: Duration) -> Value {
-        match self {
-            Source::Payments => payment(n, run),
-            Source::Templates { values } => {
-                let mut value = values[n % values.len()].clone();
-                render(
-                    &mut value,
-                    &[
-                        ("{{seq}}", n as u64),
-                        ("{{cycle}}", (n / values.len()) as u64),
-                        ("{{run}}", run),
-                        ("{{elapsed_ms}}", elapsed.as_millis() as u64),
-                    ],
-                );
-                value
+    fn value(&self, n: usize, run: u64, elapsed: Duration) -> Result<Value> {
+        let row = n % self.period();
+        let cycle = n / self.period();
+        let (template, seed, vars, step) = match self {
+            Source::Payments => return Ok(payment(n, run)),
+            Source::Schema {
+                seed, generator, ..
+            } => {
+                return generator
+                    .as_ref()
+                    .ok_or("missing compiled schema")?
+                    .sample(*seed, n as u64);
             }
-        }
+            Source::Templates { values, seed, vars } => (&values[row], seed, vars, None),
+            Source::Lifecycle { steps, seed, vars } => {
+                (&steps[row].value, seed, vars, Some(&steps[row]))
+            }
+        };
+        let mut value = template.clone();
+        let mut sample = vars.sampler(*seed, if step.is_some() { cycle } else { n });
+        render(&mut value, &mut |name| {
+            if let Some(var) = name.strip_prefix("var.") {
+                return sample(var);
+            }
+            Ok(match (name, step) {
+                ("seq", _) => n.into(),
+                ("cycle", _) | ("entity", Some(_)) => cycle.into(),
+                ("run", _) => run.into(),
+                ("elapsed_ms", _) => (elapsed.as_millis() as u64).into(),
+                ("event_ms", Some(step)) => {
+                    ((elapsed.as_millis() as u64) - u64::from(step.delay_ms)).into()
+                }
+                _ => return Err(format!("unknown source reference '{name}'").into()),
+            })
+        })?;
+        Ok(value)
     }
 }
 
 // Full-field references retain the source type. Inline references form strings.
 pub fn project(value: &mut Value, source: &Value) -> Result<()> {
+    render(value, &mut |name| {
+        let field = name
+            .strip_prefix("source.")
+            .ok_or("output references must use {{source.field}}")?;
+        source
+            .get(field)
+            .cloned()
+            .ok_or_else(|| format!("unknown source field '{field}'").into())
+    })
+}
+
+fn render(value: &mut Value, resolve: &mut impl FnMut(&str) -> Result<Value>) -> Result<()> {
     match value {
         Value::Object(map) => {
             for child in map.values_mut() {
-                project(child, source)?;
+                render(child, resolve)?;
             }
         }
         Value::Array(items) => {
             for child in items {
-                project(child, source)?;
+                render(child, resolve)?;
             }
         }
         Value::String(s) if s.contains("{{") => {
@@ -369,21 +645,16 @@ pub fn project(value: &mut Value, source: &Value) -> Result<()> {
             let mut out = String::new();
             while let Some((prefix, token)) = rest.split_once("{{") {
                 let (name, suffix) = token.split_once("}}").ok_or("unclosed source reference")?;
-                let field = name
-                    .strip_prefix("source.")
-                    .ok_or("output references must use {{source.field}}")?;
-                let v = source
-                    .get(field)
-                    .ok_or_else(|| format!("unknown source field '{field}'"))?;
+                let v = resolve(name)?;
                 if rest.len() == s.len() && prefix.is_empty() && suffix.is_empty() {
-                    *value = v.clone();
+                    *value = v;
                     return Ok(());
                 }
                 out.push_str(prefix);
-                match v {
+                match &v {
                     Value::String(text) => out.push_str(text),
                     Value::Bool(_) | Value::Number(_) => out.push_str(&v.to_string()),
-                    _ => return Err(format!("cannot interpolate '{field}' into a string").into()),
+                    _ => return Err(format!("cannot interpolate '{name}' into a string").into()),
                 }
                 rest = suffix;
             }
@@ -393,25 +664,6 @@ pub fn project(value: &mut Value, source: &Value) -> Result<()> {
         _ => {}
     }
     Ok(())
-}
-
-fn render(value: &mut Value, vars: &[(&str, u64)]) {
-    match value {
-        Value::Object(map) => map.values_mut().for_each(|v| render(v, vars)),
-        Value::Array(items) => items.iter_mut().for_each(|v| render(v, vars)),
-        Value::String(s) => {
-            for &(token, number) in vars {
-                if s == token {
-                    *value = number.into();
-                    return;
-                }
-                if s.contains(token) {
-                    *s = s.replace(token, &number.to_string());
-                }
-            }
-        }
-        _ => {}
-    }
 }
 
 // Five orders produce six records. The declined order and its retry share a Kafka key.
@@ -472,7 +724,7 @@ mod tests {
     fn custom_avro_checks_every_template_before_publishing() -> Result<()> {
         let input = include_str!("../scenarios/stock.json");
         let scenario = Scenario::parse(input)?;
-        let value = scenario.source.value(3, 0, Duration::ZERO);
+        let value = scenario.source.value(3, 0, Duration::ZERO)?;
         assert_eq!(value, json!({"sku":"sku-1", "delta":-1, "sequence":3}));
         assert!(Scenario::parse(&input.replace("-1,", "false,")).is_err());
         assert!(Scenario::parse(&input.replace(r#""key": "sku""#, r#""key": "missing""#)).is_err());
@@ -482,8 +734,8 @@ mod tests {
     #[test]
     fn templates_preserve_types_and_correlate_events() -> Result<()> {
         let s = Scenario::parse(include_str!("../scenarios/traffic.json"))?;
-        let a = s.source.value(2, 0, Duration::from_millis(15));
-        let b = s.source.value(3, 0, Duration::from_millis(35));
+        let a = s.source.value(2, 0, Duration::from_millis(15))?;
+        let b = s.source.value(3, 0, Duration::from_millis(35))?;
         assert_eq!(a["elapsed_ms"], 15);
         assert_eq!(b["event"], "checkout");
         assert_eq!(s.outputs[0].key(&a)?, "session-1");

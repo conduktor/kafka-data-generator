@@ -1,6 +1,6 @@
 # Kafka Data Generator
 
-Build reproducible Kafka benchmarks from rate profiles. Generate JSONL offline, stream correlated JSON and Avro records across topics, or replay the same keys, payloads and timing against different consumers.
+Build reproducible Kafka benchmarks from rate profiles. Generate JSONL offline, stream correlated JSON, Avro and Protobuf records across topics, or replay the same keys, payloads and timing against different consumers.
 
 ![Constant rate, linear ramp, staircase, periodic bursts, sine wave, exponential ramp, Gaussian peak and seeded arrivals.](assets/profiles.svg)
 
@@ -14,6 +14,8 @@ kafka-data-generator preview benchmark > bench.jsonl
 These are open workloads. The schedule sets the target rate independently of consumer throughput. Add a `seed` to any rate profile to randomize arrival times while keeping the record count fixed. Reusing the seed reproduces the same timing.
 
 [Linux binaries](https://github.com/conduktor/kafka-data-generator/releases) · [Docker image](https://hub.docker.com/r/conduktor/kafka-data-generator) · [CI](https://github.com/conduktor/kafka-data-generator/actions/workflows/ci.yml) · [Apache 2.0](LICENSE)
+
+For schema sampling, key distributions, lifecycle events and ACK percentiles, build this checkout with `cargo build --release --locked` and use `target/release/kafka-data-generator`. The 0.5.0 image predates these features.
 
 ## Compose a traffic spike
 
@@ -50,9 +52,45 @@ kafka-data-generator plan workload.json
 kafka-data-generator run workload.json
 ```
 
-The result reports acknowledged records, elapsed time and maximum send delay relative to the schedule. Measure consumer lag and end-to-end latency separately.
+## Control key skew and record size
+
+The [distribution scenario](scenarios/distribution.json) targets 1,000 records/s across 1,000 customer keys. A Zipf exponent of 1.1 sends about 18% of the records to the first customer. Change the key to `merchant_id` to give one merchant 80% of the traffic.
+
+```sh
+kafka-data-generator example distribution |
+  jq '.key = "merchant_id" | .pad_to_bytes = 2048' > skew.json
+kafka-data-generator run skew.json
+```
+
+`pad_to_bytes` adds a `padding` field to reach the exact serialized JSON value size. A `bytes` variable sets the size of just one ASCII field. Both exclude Kafka keys and headers. Keep `source.seed` fixed to reproduce the same values. A stage's `seed` controls arrival times independently.
+
+Compare `target_records_per_sec` with `records_per_sec` and `max_send_delay_ms` to see whether the producer kept up. `mb_per_sec` counts encoded value bytes before compression, in decimal MB/s. `ack_ms` reports approximate p50, p95 and p99 from enqueue to delivery callback, including batching and network time. Measure consumer latency separately.
+
+## Generate from a schema
+
+```sh
+kafka-data-generator from-schema json-schema order.json --seed 42 --count 100
+kafka-data-generator from-schema avro order.avsc --scenario orders --key id > orders.json
+kafka-data-generator preview orders.json | head -n 3
+
+protoc --include_imports --descriptor_set_out=orders.pb orders.proto
+kafka-data-generator from-schema protobuf orders.pb --message shop.Order \
+  --scenario orders.raw --key orderId > orders-raw.json
+```
+
+Without `--scenario`, the command writes JSONL. With it, the scenario embeds the schema and generates a new sample at each deadline. Choose a required, nonempty string or numeric key. Use the Protobuf JSON field name, such as `orderId` for `order_id`.
+
+Avro uses Schema Registry. Protobuf writes raw message bytes. JSON Schema supports objects, arrays, enums, bounds, local references, UUIDs and date-times. Recursive types, remote references and unsupported constraints such as `pattern` fail offline.
 
 ## Correlate records across Kafka topics
+
+The [lifecycle scenario](scenarios/lifecycle.json) schedules four new orders per second. A payment occurs 100 ms after creation, then takes 600 ms to arrive. The shipment occurs 300 ms after creation, so its record arrives first. Both copies of the payment keep the same order ID, customer ID and event time.
+
+```sh
+kafka-data-generator preview lifecycle | jq -c 'select(.key == "order-0")'
+```
+
+For a `lifecycle` source, stage rates count new entities per second. Each step advances event time by `after_ms`. Set `delay_ms` to delay delivery or `duplicates` to add copies. Every step for an entity shares its `{{entity}}` and seeded variables. The next cycle starts after the last delayed step.
 
 The [checkout scenario](scenarios/checkout.json) publishes 75 orders, 90 payment attempts and 75 shipments per minute. Each order keeps its Kafka key across all three topics. One order in five needs a payment retry. Only the successful attempt triggers a shipment.
 

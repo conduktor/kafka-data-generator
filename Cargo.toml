@@ -2,7 +2,7 @@
 name = "kafka-data-generator"
 version = "0.5.0"
 edition = "2024"
-description = "Generate JSONL offline or stream synthetic JSON and Avro records to Kafka"
+description = "Generate JSONL offline or stream synthetic JSON, Avro and Protobuf records to Kafka"
 license = "Apache-2.0"
 repository = "https://github.com/conduktor/kafka-data-generator"
 keywords = ["kafka", "avro", "jsonl", "data-generator", "synthetic-data"]
@@ -15,6 +15,7 @@ base64 = "0.23"
 fastrand = "2.5"
 futures-executor = "0.3"
 libm = "0.2"
+prost-reflect = { version = "0.16.5", features = ["serde"] }
 rdkafka = { version = "0.40", default-features = false, features = ["cmake-build", "naive-runtime", "ssl"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
