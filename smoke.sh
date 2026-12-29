@@ -62,5 +62,30 @@ for topic in orders.created payments.transactions shipments.dispatched; do
       ([$trace[] | select(.topic == $topic) | {key,value}] | ordered)'
 done
 
+# Delivery metrics count encoded value bytes. Verify them independently on the broker.
+jq '.pad_to_bytes = 1536' scenarios/distribution.json |
+  "${generator[@]}" run - --count 500 |
+  jq -e '.acknowledged == 500 and .target_records_per_sec == 1000 and
+    .records_per_sec > 0 and .mb_per_sec > 0 and .bytes_sent == 768000 and
+    .ack_ms.p50 > 0 and .ack_ms.p50 <= .ack_ms.p95 and .ack_ms.p95 <= .ack_ms.p99'
+timeout 30 "${broker[@]}" rpk topic consume orders.benchmark -o :end |
+  jq -se 'length == 500 and all(.[]; (.value | utf8bytelength) == 1536 and (.value | fromjson | .payload | length) == 1024)'
+
+# The schema drives values across cycles and the broker decodes the real Avro wire format.
+jq '.encoding.schema' scenarios/stock.json |
+  "${generator[@]}" from-schema avro - --seed 42 --scenario sampled.stock --key sku |
+  "${generator[@]}" run - --count 10 | jq -e '.acknowledged == 10'
+timeout 30 "${broker[@]}" rpk topic consume sampled.stock --use-schema-registry=value -o :end -f '%v\n' |
+  jq -se 'length == 10 and (map(.sku) | unique | length) == 10'
+
+# Check late delivery and duplicate events across two topics against the offline trace.
+"${generator[@]}" run lifecycle |
+  jq -e '.acknowledged == 120 and .topics == {"orders.events":80,"payments.captured":40}'
+for topic in orders.events payments.captured; do
+  expected=$("${generator[@]}" preview lifecycle | jq -sc --arg t "$topic" 'map(select(.topic == $t) | [.key,.value]) | sort')
+  timeout 30 "${broker[@]}" rpk topic consume "$topic" -o :end |
+    jq -se --argjson expected "$expected" 'map([.key,(.value|fromjson)]) | sort == $expected'
+done
+
 # Neither the generator nor the independent readers above should create a consumer group.
 "${broker[@]}" rpk group list --format json | jq -e 'length == 0'

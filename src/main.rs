@@ -1,3 +1,4 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
     env, fs,
     io::{self, Read, Write},
@@ -20,12 +21,16 @@ Offline commands
   generate COUNT [SCENARIO]  Write COUNT JSON values as JSONL without waiting
   preview [SCENARIO]         Print one cycle with at_ms, topic, key and value
   example [NAME]             Print a built-in scenario as editable JSON
+  from-schema FORMAT FILE    Sample Avro, JSON Schema or a Protobuf descriptor set
+    FORMAT: avro | json-schema | protobuf (requires --message package.Type)
+    [--seed N] [--count N | --scenario TOPIC --key FIELD]
 
 Kafka commands
   run [SCENARIO]             Produce one cycle. Add --count N or --repeat
   replay [SCENARIO]          Read preview JSONL from stdin and replay its timing
 
-SCENARIO is payments (default), checkout, stock, traffic, benchmark, a JSON file or - for stdin.
+SCENARIO is payments (default), checkout, stock, traffic, benchmark,
+distribution, lifecycle, a JSON file or - for stdin.
 Offline output is deterministic. A count can span multiple cycles.
 Put options after the scenario. Replay reserves stdin for trace records.
 Set KAFKA_BOOTSTRAP_SERVERS and, for Avro, KAFKA_SCHEMA_REGISTRY_URL.
@@ -41,6 +46,8 @@ https://github.com/conduktor/kafka-data-generator";
 fn example(name: &str) -> Option<&'static str> {
     match name {
         "payments" => Some(PAYMENTS),
+        "distribution" => Some(include_str!("../scenarios/distribution.json")),
+        "lifecycle" => Some(include_str!("../scenarios/lifecycle.json")),
         "checkout" => Some(include_str!("../scenarios/checkout.json")),
         "traffic" => Some(include_str!("../scenarios/traffic.json")),
         "benchmark" => Some(include_str!("../scenarios/benchmark.json")),
@@ -89,9 +96,15 @@ fn offline(out: &mut impl Write, scenario: &Scenario, limit: Limit) -> Result<()
 fn describe() -> serde_json::Value {
     json!({
         "version": env!("CARGO_PKG_VERSION"),
-        "scenarios": ["payments", "checkout", "stock", "traffic", "benchmark"],
+        "scenarios": ["payments", "checkout", "stock", "traffic", "benchmark", "distribution", "lifecycle"],
         "scenario_input": "name (payments by default), JSON file path, or - for stdin",
-        "encodings": ["json", "avro"],
+        "encodings": ["json", "avro", "protobuf"],
+        "schema_formats": ["json-schema", "avro", "protobuf"],
+        "protobuf": "FileDescriptorSet with imports and --message package.Type. Raw Protobuf on Kafka, JSON mapping offline",
+        "pad_to_bytes": "exact JSON value size including the generated padding field. Excludes the Kafka key and headers",
+        "variables": {"example": "example distribution", "types": ["uniform", "zipf", "hot", "bytes"], "seed": "source.seed, default 0"},
+        "lifecycle": {"example": "example lifecycle", "rate": "entities/s", "timing": "after_ms advances event time, delay_ms delays delivery, duplicates adds identical copies"},
+        "metrics": "encoded value bytes, records/s, target records/s, decimal MB/s and delivery latency percentiles in ms",
         "correlation": {
             "example": "example checkout",
             "outputs": "ordered list of topics with a key field, encoding, optional when filter and optional value template",
@@ -105,6 +118,7 @@ fn describe() -> serde_json::Value {
         "seed": "optional u64 per stage for reproducible random arrivals with a fixed count",
         "offline": {
             "example [NAME]": "scenario JSON",
+            "from-schema FORMAT FILE [--message TYPE] [--seed N] [--count N | --scenario TOPIC --key FIELD]": "JSONL samples (default one) or an editable scenario with a streaming schema source. FILE can be - for stdin",
             "plan [SCENARIO]": "validate, report duration_ms and counts per topic for one cycle",
             "generate COUNT [SCENARIO]": "JSONL values without delays",
             "preview [SCENARIO]": "one cycle as JSONL with at_ms, topic, key and value"
@@ -131,9 +145,76 @@ fn count(value: Option<String>) -> Result<NonZeroUsize> {
         .map_err(|_| "count must be a positive integer".into())
 }
 
+fn from_schema(mut args: impl Iterator<Item = String>, out: &mut impl Write) -> Result<()> {
+    use kafka_data_generator::schema::{Generator, MAX_SCHEMA_BYTES};
+    let format = args
+        .next()
+        .ok_or("expected avro, json-schema or protobuf")?;
+    let file = args.next().ok_or("expected a schema path or - for stdin")?;
+    let (mut message, mut seed, mut samples, mut topic, mut key) = (None, None, None, None, None);
+    while let Some(flag) = args.next() {
+        let arg = args
+            .next()
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        match flag.as_str() {
+            "--message" if message.is_none() => message = Some(arg),
+            "--seed" if seed.is_none() => seed = Some(arg.parse::<u64>()?),
+            "--count" if samples.is_none() => samples = Some(count(Some(arg))?.get()),
+            "--scenario" if topic.is_none() => topic = Some(arg),
+            "--key" if key.is_none() => key = Some(arg),
+            _ => return Err(format!("unexpected or duplicate option {flag}").into()),
+        }
+    }
+    if topic.is_some() != key.is_some() || (topic.is_some() && samples.is_some()) {
+        return Err("use --count N or --scenario TOPIC --key FIELD".into());
+    }
+    let mut bytes = Vec::new();
+    let reader: Box<dyn Read> = if file == "-" {
+        Box::new(io::stdin())
+    } else {
+        Box::new(fs::File::open(file)?)
+    };
+    reader
+        .take(MAX_SCHEMA_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let generator = Generator::parse(&format, &bytes, message.as_deref())?;
+    let seed = seed.unwrap_or_default();
+    if let Some(topic) = topic {
+        let mut source = json!({"type":"schema", "seed":seed});
+        let encoding = match format.as_str() {
+            "json-schema" => {
+                source["schema"] = serde_json::from_slice(&bytes)?;
+                json!({"type":"json"})
+            }
+            "avro" => {
+                json!({"type":"avro","schema":serde_json::from_slice::<serde_json::Value>(&bytes)?})
+            }
+            "protobuf" => {
+                json!({"type":"protobuf","message":message,"descriptor":STANDARD.encode(&bytes)})
+            }
+            _ => unreachable!(),
+        };
+        let spec = json!({
+            "topic":topic, "key": key, "source":source, "encoding":encoding,
+            "stages":[{"shape":"constant", "seconds":10, "rate":10}]
+        });
+        let text = serde_json::to_string_pretty(&spec)?;
+        Scenario::parse(&text)?;
+        writeln!(out, "{text}")?;
+    } else {
+        for index in 0..samples.unwrap_or(1) {
+            writeln!(out, "{}", generator.sample(seed, index as u64)?)?;
+        }
+    }
+    Ok(())
+}
+
 fn run() -> Result<()> {
     let mut args = env::args().skip(1).peekable();
     let command = args.next().unwrap_or_else(|| "--help".into());
+    if command == "from-schema" {
+        return from_schema(args, &mut io::stdout().lock());
+    }
     let mut limit = if command == "generate" {
         Limit::Count(count(args.next())?)
     } else {
@@ -167,7 +248,7 @@ fn run() -> Result<()> {
         "example" => write!(
             out,
             "{}",
-            example(&name).ok_or("expected payments, checkout, stock, traffic or benchmark")?
+            example(&name).ok_or("unknown scenario, see describe")?
         )?,
         "generate" | "preview" => offline(&mut out.lock(), &load(&name)?, limit)?,
         "replay" if name == "-" => {

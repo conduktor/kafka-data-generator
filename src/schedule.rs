@@ -193,36 +193,60 @@ pub fn validate(stages: &[Stage]) -> Result<()> {
     Ok(())
 }
 
-fn spans(stages: &[Stage], repeat: bool) -> impl Iterator<Item = (&Stage, Duration, f64, u64)> {
+fn spans(
+    stages: &[Stage],
+    repeat: bool,
+    tail: Duration,
+) -> impl Iterator<Item = (&Stage, Duration, f64, u64)> {
     let mut start = Duration::ZERO;
     let mut credit = 0.0;
     let length = if repeat { usize::MAX } else { stages.len() };
-    stages.iter().cycle().take(length).map(move |stage| {
-        let offset = start;
-        start += Duration::from_secs(stage.seconds.into());
-        // Keep fractional messages across stage boundaries, including quiet intervals.
-        let carry = credit;
-        let count = carry + stage.count(f64::from(stage.seconds));
-        credit = count.fract();
-        (stage, offset, carry, count as u64)
-    })
+    stages
+        .iter()
+        .cycle()
+        .take(length)
+        .enumerate()
+        .map(move |(index, stage)| {
+            let offset = start;
+            start += Duration::from_secs(stage.seconds.into());
+            // A lifecycle flushes delayed events before the next cycle begins.
+            if !tail.is_zero() && (index + 1).is_multiple_of(stages.len()) {
+                start += tail;
+            }
+            // Keep fractional messages across stage boundaries, including quiet intervals.
+            let carry = credit;
+            let count = carry + stage.count(f64::from(stage.seconds));
+            credit = count.fract();
+            (stage, offset, carry, count as u64)
+        })
 }
 
 pub fn cycle(stages: &[Stage]) -> (Duration, u128) {
-    spans(stages, false).fold((Duration::ZERO, 0), |(_, records), (stage, start, _, n)| {
-        (
-            start + Duration::from_secs(stage.seconds.into()),
-            records + u128::from(n),
-        )
-    })
+    spans(stages, false, Duration::ZERO).fold(
+        (Duration::ZERO, 0),
+        |(_, records), (stage, start, _, n)| {
+            (
+                start + Duration::from_secs(stage.seconds.into()),
+                records + u128::from(n),
+            )
+        },
+    )
 }
 
 pub fn deadlines(stages: &[Stage], limit: Limit) -> impl Iterator<Item = Duration> {
+    deadlines_with_tail(stages, limit, Duration::ZERO)
+}
+
+pub fn deadlines_with_tail(
+    stages: &[Stage],
+    limit: Limit,
+    tail: Duration,
+) -> impl Iterator<Item = Duration> {
     let max = match limit {
         Limit::Count(n) => n.get(),
         _ => usize::MAX,
     };
-    spans(stages, !matches!(limit, Limit::Default))
+    spans(stages, !matches!(limit, Limit::Default), tail)
         .flat_map(|(stage, offset, carry, count)| {
             let mut rng = stage.seed.map(fastrand::Rng::with_seed);
             let volume = stage.count(f64::from(stage.seconds));

@@ -1,0 +1,27 @@
+{
+  "topic": "orders.benchmark",
+  "key": "customer_id",
+  "encoding": { "type": "json" },
+  "source": {
+    "type": "templates",
+    "seed": 42,
+    "vars": {
+      "customer": { "type": "zipf", "cardinality": 1000, "exponent": 1.1 },
+      "merchant": { "type": "hot", "cardinality": 100, "share": 0.8 },
+      "region": { "type": "uniform", "cardinality": 8 },
+      "padding": { "type": "bytes", "size": 1024 }
+    },
+    "values": [
+      {
+        "order_id": "order-{{seq}}",
+        "customer_id": "customer-{{var.customer}}",
+        "merchant_id": "merchant-{{var.merchant}}",
+        "region": "{{var.region}}",
+        "payload": "{{var.padding}}"
+      }
+    ]
+  },
+  "stages": [
+    { "shape": "constant", "seconds": 10, "rate": 1000 }
+  ]
+}
