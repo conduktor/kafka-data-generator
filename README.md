@@ -90,6 +90,10 @@ For example, this output routes only approved payments to a shipment topic.
 
 Use `when` for equality on literal fields in [template rows](scenarios/stock.json), or on `attempt` and `status` in [payments](scenarios/payments.json). This lets `plan` count records per topic offline. Rates and limits count records across all topics. A count can stop mid-order. Kafka guarantees ordering within a partition only. Use the key to correlate records across topics.
 
+For a compacted topic, set `compact` to `true` and add a rule such as `"tombstone_when": {"retired": true}`. Matching rows keep their key and send a Kafka null. Existing topics keep their broker settings.
+
+For schema evolution tests, add an array of Avro writer schemas in `encoding.revisions`. The producer rotates through the original schema and each revision in order. Use `plan` to check every template against every schema offline.
+
 ## Automate with a CLI or an agent
 
 ```sh

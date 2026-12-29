@@ -1,8 +1,3 @@
-mod connection;
-mod kafka;
-mod scenario;
-mod schedule;
-
 use std::{
     env, fs,
     io::{self, Read, Write},
@@ -10,11 +5,12 @@ use std::{
     process::ExitCode,
 };
 
-use scenario::{Event, Scenario};
+use kafka_data_generator::{
+    Limit, PAYMENTS, Result, kafka,
+    scenario::{self, Event, Scenario},
+};
 use serde_json::json;
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const PAYMENTS: &str = include_str!("../scenarios/payments.json");
 const HELP: &str = "\
 Kafka Data Generator
 
@@ -68,7 +64,12 @@ fn load(name: &str) -> Result<Scenario> {
 
 fn offline(out: &mut impl Write, scenario: &Scenario, limit: Limit) -> Result<()> {
     for record in scenario.records(limit, 0) {
-        let scenario::Record { at, output, value } = record?;
+        let scenario::Record {
+            at,
+            output,
+            key,
+            value,
+        } = record?;
         let topic = &scenario.outputs[output];
         if let Limit::Count(_) = limit {
             writeln!(out, "{value}")?;
@@ -76,7 +77,7 @@ fn offline(out: &mut impl Write, scenario: &Scenario, limit: Limit) -> Result<()
             let event = Event {
                 at_ms: at.as_millis().try_into()?,
                 topic: topic.topic.clone(),
-                key: topic.key(&value)?,
+                key,
                 value,
             };
             writeln!(out, "{}", serde_json::to_string(&event)?)?;
@@ -98,6 +99,8 @@ fn describe() -> serde_json::Value {
             "when": "match literal source fields by equality, e.g. {\"status\":\"APPROVED\"}",
             "rate": "total Kafka records/s across outputs. --count can end within a group"
         },
+        "compact": "set compact to true on an output. tombstone_when matches literal source fields and writes a Kafka null with the same key",
+        "revisions": "add Avro schemas in encoding.revisions to rotate writer schemas in order after encoding.schema",
         "stage_examples": serde_json::from_str::<serde_json::Value>(include_str!("../scenarios/benchmark.json")).unwrap()["stages"],
         "seed": "optional u64 per stage for reproducible random arrivals with a fixed count",
         "offline": {
@@ -126,13 +129,6 @@ fn count(value: Option<String>) -> Result<NonZeroUsize> {
         .ok_or("expected a count")?
         .parse()
         .map_err(|_| "count must be a positive integer".into())
-}
-
-#[derive(Clone, Copy)]
-enum Limit {
-    Default,
-    Count(NonZeroUsize),
-    Continuous,
 }
 
 fn run() -> Result<()> {
@@ -178,7 +174,7 @@ fn run() -> Result<()> {
             return Err("replay reads its events from stdin, use a scenario file or name".into());
         }
         "replay" => kafka::replay(&load(&name)?, io::stdin().lock())?,
-        "run" => kafka::produce(&load(&name)?, limit)?,
+        "run" => kafka::produce(load(&name)?, limit)?,
         _ => return Err(format!("unknown command '{command}', see --help").into()),
     }
     Ok(())

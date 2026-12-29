@@ -17,33 +17,44 @@ use serde_json::Value;
 
 use crate::connection::{Registry, client};
 use crate::{
-    Limit, Result, Scenario,
-    scenario::{Event, Output, Record},
+    Limit, Result,
+    scenario::{Event, Record, Scenario},
     schedule,
 };
 
 const PARTITIONS: i32 = 3;
 const TIMEOUT: Duration = Duration::from_secs(15);
 
-fn create_topics(config: &ClientConfig, outputs: &[Output]) -> Result<()> {
-    let mode = env::var("KAFKA_TOPIC_MODE");
-    let topics = match mode.as_deref() {
+pub fn create_topics<'a>(
+    config: &ClientConfig,
+    names: impl IntoIterator<Item = (&'a str, bool)>,
+) -> Result<()> {
+    let demo = match env::var("KAFKA_TOPIC_MODE").as_deref() {
         Err(env::VarError::NotPresent) | Ok("existing") => return Ok(()),
-        // Ask the broker for its defaults, including the replication factor.
-        Ok("create") => outputs
-            .iter()
-            .map(|o| NewTopic::new(&o.topic, -1, TopicReplication::Fixed(-1)))
-            .collect::<Vec<_>>(),
-        Ok("demo") => outputs
-            .iter()
-            .map(|o| {
-                NewTopic::new(&o.topic, PARTITIONS, TopicReplication::Fixed(1))
-                    .set("segment.bytes", "8388608")
-                    .set("retention.bytes", "16777216")
-            })
-            .collect(),
+        Ok("create") => false,
+        Ok("demo") => true,
         _ => return Err("KAFKA_TOPIC_MODE must be existing, create or demo".into()),
     };
+    let topics: Vec<_> = names
+        .into_iter()
+        .map(|(name, compact)| {
+            let mut topic = if demo {
+                NewTopic::new(name, PARTITIONS, TopicReplication::Fixed(1))
+                    .set("segment.bytes", "8388608")
+                    .set("retention.bytes", "16777216")
+            } else {
+                // Ask the broker for its defaults, including the replication factor.
+                NewTopic::new(name, -1, TopicReplication::Fixed(-1))
+            };
+            if compact {
+                topic = topic.set(
+                    "cleanup.policy",
+                    if demo { "compact,delete" } else { "compact" },
+                );
+            }
+            topic
+        })
+        .collect();
     let admin: AdminClient<DefaultClientContext> = config.create()?;
     let opts = AdminOptions::new().request_timeout(Some(TIMEOUT));
     for result in block_on(admin.create_topics(&topics, &opts))? {
@@ -100,15 +111,55 @@ fn acknowledge(pending: &mut Vec<DeliveryFuture>) -> Result<()> {
     Ok(())
 }
 
-pub fn produce(scenario: &Scenario, limit: Limit) -> Result<()> {
-    let run = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros() as u64;
-    let events = scenario.records(limit, run);
-    let duration = if matches!(limit, Limit::Default) {
-        schedule::cycle(&scenario.stages).0
-    } else {
-        Duration::ZERO
-    };
-    send(scenario, events, duration)
+pub fn producer(mut config: ClientConfig) -> Result<FutureProducer> {
+    Ok(config
+        .set("enable.idempotence", "true")
+        .set("delivery.timeout.ms", TIMEOUT.as_millis().to_string())
+        .create()?)
+}
+
+fn connect(scenario: &Scenario) -> Result<FutureProducer> {
+    let config = client()?;
+    create_topics(
+        &config,
+        scenario
+            .outputs
+            .iter()
+            .map(|o| (o.topic.as_str(), o.compact)),
+    )?;
+    producer(config)
+}
+
+pub fn produce(scenario: Scenario, limit: Limit) -> Result<()> {
+    let producer = connect(&scenario)?;
+    Stream::prepare(scenario)?.publish(&producer, limit)
+}
+
+/// Resolve all schema IDs before starting concurrent streams or committing offsets.
+pub struct Stream {
+    scenario: Scenario,
+    schema_ids: Vec<Vec<u32>>,
+}
+
+impl Stream {
+    pub fn prepare(scenario: Scenario) -> Result<Self> {
+        let schema_ids = schema_ids(&scenario)?;
+        Ok(Self {
+            scenario,
+            schema_ids,
+        })
+    }
+
+    pub fn publish(&self, producer: &FutureProducer, limit: Limit) -> Result<()> {
+        let run = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros() as u64;
+        let events = self.scenario.records(limit, run);
+        let duration = if matches!(limit, Limit::Default) {
+            schedule::cycle(&self.scenario.stages).0
+        } else {
+            Duration::ZERO
+        };
+        send(producer, &self.scenario, &self.schema_ids, events, duration)
+    }
 }
 
 pub fn replay(scenario: &Scenario, input: impl BufRead) -> Result<()> {
@@ -121,38 +172,46 @@ pub fn replay(scenario: &Scenario, input: impl BufRead) -> Result<()> {
     });
     let first = events.next().ok_or("empty trace")??;
     send(
+        &connect(scenario)?,
         scenario,
+        &schema_ids(scenario)?,
         std::iter::once(Ok(first)).chain(events),
         Duration::ZERO,
     )
 }
 
-fn send(
-    scenario: &Scenario,
-    events: impl Iterator<Item = Result<Record>>,
-    duration: Duration,
-) -> Result<()> {
-    let mut config = client()?;
-    create_topics(&config, &scenario.outputs)?;
-    let mut writers = Vec::with_capacity(scenario.outputs.len());
+fn schema_ids(scenario: &Scenario) -> Result<Vec<Vec<u32>>> {
+    let mut ids = Vec::with_capacity(scenario.outputs.len());
     for output in &scenario.outputs {
-        writers.push(if let Some(schema) = output.schema() {
+        let mut versions = Vec::new();
+        for schema in output.schemas() {
             let register = match env::var("KAFKA_AUTO_REGISTER_SCHEMAS").as_deref() {
                 Err(env::VarError::NotPresent) | Ok("true") => true,
                 Ok("false") => false,
                 _ => return Err("KAFKA_AUTO_REGISTER_SCHEMAS must be true or false".into()),
             };
-            let writer = GenericDatumWriter::builder(schema).build()?;
-            let id = schema_id(&output.topic, schema, register)?;
-            Some((schema, writer, id))
-        } else {
-            None
-        });
+            versions.push(schema_id(&output.topic, schema, register)?);
+        }
+        ids.push(versions);
     }
-    let producer: FutureProducer = config
-        .set("enable.idempotence", "true")
-        .set("delivery.timeout.ms", TIMEOUT.as_millis().to_string())
-        .create()?;
+    Ok(ids)
+}
+
+fn send(
+    producer: &FutureProducer,
+    scenario: &Scenario,
+    schema_ids: &[Vec<u32>],
+    events: impl Iterator<Item = Result<Record>>,
+    duration: Duration,
+) -> Result<()> {
+    let mut writers = Vec::with_capacity(scenario.outputs.len());
+    for (output, ids) in scenario.outputs.iter().zip(schema_ids) {
+        let mut versions = Vec::new();
+        for (schema, &id) in output.schemas().zip(ids) {
+            versions.push((schema, GenericDatumWriter::builder(schema).build()?, id));
+        }
+        writers.push(versions);
+    }
     let mut pending = Vec::new();
     let mut sent = vec![0u64; scenario.outputs.len()];
     let mut max_delay = Duration::ZERO;
@@ -161,7 +220,12 @@ fn send(
     }
     let start = Instant::now();
     for event in events {
-        let Record { at, output, value } = event?;
+        let Record {
+            at,
+            output,
+            key,
+            value,
+        } = event?;
         // Bound outstanding deliveries during bursts. Wait for ACKs during idle time.
         if pending.len() >= 128 || at.saturating_sub(start.elapsed()) > Duration::from_millis(10) {
             acknowledge(&mut pending)?;
@@ -170,14 +234,18 @@ fn send(
             sleep(delay);
         }
         let destination = &scenario.outputs[output];
-        let key = destination.key(&value)?;
-        let bytes = match &writers[output] {
-            Some((s, writer, id)) => encode(s, writer, *id, value)?,
-            None => serde_json::to_vec(&value)?,
-        };
-        let record = FutureRecord::to(&destination.topic)
-            .key(&key)
-            .payload(&bytes);
+        let mut record = FutureRecord::<String, Vec<u8>>::to(&destination.topic).key(&key);
+        let bytes;
+        if !value.is_null() {
+            let versions = &writers[output];
+            bytes = if versions.is_empty() {
+                serde_json::to_vec(&value)?
+            } else {
+                let (schema, writer, id) = &versions[sent[output] as usize % versions.len()];
+                encode(schema, writer, *id, value)?
+            };
+            record = record.payload(&bytes);
+        }
         pending.push(producer.send_result(record).map_err(|(error, _)| error)?);
         max_delay = max_delay.max(start.elapsed().saturating_sub(at));
         sent[output] += 1;
@@ -212,7 +280,7 @@ mod tests {
     #[test]
     fn avro_round_trip_uses_the_registered_id() -> Result<()> {
         let scenario = Scenario::parse(crate::PAYMENTS)?;
-        let schema = scenario.outputs[0].schema().unwrap();
+        let schema = scenario.outputs[0].schemas().next().unwrap();
         let writer = GenericDatumWriter::builder(schema).build()?;
         let reader = GenericDatumReader::builder(schema).build()?;
         let payment = scenario.records(Limit::Default, 123).next().unwrap()?.value;

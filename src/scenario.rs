@@ -32,6 +32,10 @@ pub struct Output {
     encoding: Encoding,
     #[serde(default)]
     when: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub compact: bool,
+    #[serde(default)]
+    tombstone_when: BTreeMap<String, Value>,
     value: Option<Value>,
 }
 
@@ -49,6 +53,8 @@ enum Encoding {
     Avro {
         #[serde(deserialize_with = "parse_schema")]
         schema: Box<Schema>,
+        #[serde(default, deserialize_with = "parse_revisions")]
+        revisions: Vec<Schema>,
     },
 }
 
@@ -60,17 +66,29 @@ fn parse_schema<'de, D: serde::Deserializer<'de>>(
         .map_err(serde::de::Error::custom)
 }
 
+fn parse_revisions<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Vec<Schema>, D::Error> {
+    Vec::<Value>::deserialize(input)?
+        .into_iter()
+        .map(|value| Schema::parse(value).map_err(serde::de::Error::custom))
+        .collect()
+}
+
+#[derive(Deserialize)]
+#[serde(try_from = "Spec")]
 pub struct Scenario {
     pub outputs: Vec<Output>,
     pub stages: Vec<Stage>,
     source: Source,
     // One period of the source, independent of the duration or rate profile.
-    routes: Vec<(usize, usize)>,
+    routes: Vec<(usize, usize, bool)>,
 }
 
 pub struct Record {
     pub at: Duration,
     pub output: usize,
+    pub key: String,
     pub value: Value,
 }
 
@@ -91,24 +109,45 @@ impl Event {
         if event.at_ms < previous_ms {
             return Err("at_ms must be nondecreasing".into());
         }
-        if event.key != scenario.outputs[output].key(&event.value)? {
+        let destination = &scenario.outputs[output];
+        if event.value.is_null() {
+            if event.key.is_empty() || destination.tombstone_when.is_empty() {
+                return Err("undeclared tombstone or missing key".into());
+            }
+        } else if event.key != destination.key(&event.value)? {
             return Err("key does not match the configured field".into());
         }
         Ok(Record {
             at: Duration::from_millis(event.at_ms),
             output,
+            key: event.key,
             value: event.value,
         })
     }
 }
 
-impl Scenario {
-    pub fn parse(input: &str) -> Result<Self> {
+pub fn validate_topic(topic: &str) -> Result<()> {
+    if topic.is_empty()
+        || topic.len() > 249
+        || topic == "."
+        || topic == ".."
+        || !topic
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    {
+        return Err(format!("invalid Kafka topic name '{topic}'").into());
+    }
+    Ok(())
+}
+
+impl TryFrom<Spec> for Scenario {
+    type Error = Box<dyn std::error::Error>;
+    fn try_from(spec: Spec) -> Result<Self> {
         let Spec {
             source,
             stages,
             routing,
-        } = serde_json::from_str(input)?;
+        } = spec;
         schedule::validate(&stages)?;
         let outputs = match routing {
             Routing::Single(output) => vec![output],
@@ -119,15 +158,9 @@ impl Scenario {
         }
         for (i, output) in outputs.iter().enumerate() {
             let topic = &output.topic;
-            if topic.is_empty()
-                || topic.len() > 249
-                || topic == "."
-                || topic == ".."
-                || !topic
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-            {
-                return Err(format!("invalid Kafka topic name '{topic}'").into());
+            validate_topic(topic)?;
+            if !output.compact && !output.tombstone_when.is_empty() {
+                return Err(format!("tombstone_when on '{topic}' requires compact").into());
             }
             if outputs[..i].iter().any(|o| &o.topic == topic) {
                 return Err(format!("duplicate output topic '{topic}'").into());
@@ -143,10 +176,14 @@ impl Scenario {
                 }
                 let value = output.project(&sample)?;
                 output.key(&value)?;
-                if let Some(schema) = output.schema() {
-                    apache_avro::types::Value::try_from(value)?.resolve(schema)?;
+                let tombstone = !output.tombstone_when.is_empty()
+                    && source.matches(row, &sample, &output.tombstone_when)?;
+                if !tombstone {
+                    for schema in output.schemas() {
+                        apache_avro::types::Value::try_from(value.clone())?.resolve(schema)?;
+                    }
                 }
-                routes.push((row, i));
+                routes.push((row, i, tombstone));
                 used[i] = true;
             }
         }
@@ -159,6 +196,12 @@ impl Scenario {
             source,
             routes,
         })
+    }
+}
+
+impl Scenario {
+    pub fn parse(input: &str) -> Result<Self> {
+        Ok(serde_json::from_str(input)?)
     }
 
     pub fn output_index(&self, topic: &str) -> Result<usize> {
@@ -180,7 +223,7 @@ impl Scenario {
         schedule::deadlines(&self.stages, limit)
             .enumerate()
             .map(move |(n, at)| {
-                let (row, output) = self.routes[n % self.routes.len()];
+                let (row, output, tombstone) = self.routes[n % self.routes.len()];
                 let index = n / self.routes.len() * self.source.period() + row;
                 // Reuse the same source row, including its generated timestamp, across outputs.
                 if last != Some(index) {
@@ -188,7 +231,13 @@ impl Scenario {
                     last = Some(index);
                 }
                 let value = self.outputs[output].project(&source)?;
-                Ok(Record { at, output, value })
+                let key = self.outputs[output].key(&value)?;
+                Ok(Record {
+                    at,
+                    output,
+                    key,
+                    value: if tombstone { Value::Null } else { value },
+                })
             })
     }
 
@@ -196,13 +245,25 @@ impl Scenario {
         let (duration, records) = schedule::cycle(&self.stages);
         let period = self.routes.len() as u128;
         let mut counts = vec![0u128; self.outputs.len()];
-        for (i, &(_, output)) in self.routes.iter().enumerate() {
+        for (i, &(_, output, _)) in self.routes.iter().enumerate() {
             counts[output] += records / period + u128::from((i as u128) < records % period);
         }
         let mut topics: Vec<_> = self.outputs.iter().zip(counts).map(|(o,count)| json!({
             "topic": o.topic, "key": o.key, "records": count,
             "encoding": match o.encoding { Encoding::Json => "json", Encoding::Avro {..} => "avro" }
         })).collect();
+        for (topic, output) in topics.iter_mut().zip(&self.outputs) {
+            if output.compact {
+                topic["compact"] = json!(true);
+            }
+            if !output.tombstone_when.is_empty() {
+                topic["tombstone_when"] = json!(output.tombstone_when);
+            }
+            let schemas = output.schemas().count();
+            if schemas > 1 {
+                topic["writer_schemas"] = json!(schemas);
+            }
+        }
         let mut plan = if topics.len() == 1 {
             topics.remove(0)
         } else {
@@ -224,11 +285,12 @@ impl Output {
             }
         }
     }
-    pub fn schema(&self) -> Option<&Schema> {
-        match &self.encoding {
-            Encoding::Json => None,
-            Encoding::Avro { schema } => Some(schema),
-        }
+    pub fn schemas(&self) -> impl Iterator<Item = &Schema> {
+        let (first, rest): (Option<&Schema>, &[Schema]) = match &self.encoding {
+            Encoding::Json => (None, &[]),
+            Encoding::Avro { schema, revisions } => (Some(schema), revisions),
+        };
+        first.into_iter().chain(rest)
     }
 
     pub fn key(&self, value: &Value) -> Result<String> {
@@ -290,7 +352,7 @@ impl Source {
 }
 
 // Full-field references retain the source type. Inline references form strings.
-fn project(value: &mut Value, source: &Value) -> Result<()> {
+pub fn project(value: &mut Value, source: &Value) -> Result<()> {
     match value {
         Value::Object(map) => {
             for child in map.values_mut() {
@@ -426,7 +488,44 @@ mod tests {
         assert_eq!(b["event"], "checkout");
         assert_eq!(s.outputs[0].key(&a)?, "session-1");
         assert_eq!(s.outputs[0].key(&a)?, s.outputs[0].key(&b)?);
-        assert!(s.outputs[0].schema().is_none());
+        assert!(s.outputs[0].schemas().next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn tombstones_keep_the_original_key_through_preview_and_replay() -> Result<()> {
+        let mut config: Value = serde_json::from_str(include_str!("../scenarios/stock.json"))?;
+        config["tombstone_when"] = json!({"delta": -1});
+        assert!(Scenario::parse(&config.to_string()).is_err());
+        config["compact"] = json!(true);
+        let scenario = Scenario::parse(&config.to_string())?;
+        let mut records = scenario.records(Limit::Default, 0);
+        let update = records.next().unwrap()?;
+        let delete = records.next().unwrap()?;
+        assert_eq!(update.key, delete.key);
+        assert!(delete.value.is_null());
+        let mut trace = json!({"topic":"store.stock", "key":delete.key, "value":null, "at_ms":42});
+        assert_eq!(
+            Event::read(&trace.to_string(), &scenario, 0)?.key,
+            update.key
+        );
+        let original = Scenario::parse(include_str!("../scenarios/stock.json"))?;
+        assert!(Event::read(&trace.to_string(), &original, 0).is_err());
+        trace["key"] = json!("");
+        assert!(Event::read(&trace.to_string(), &scenario, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn every_template_must_match_every_avro_revision() -> Result<()> {
+        let mut input: Value = serde_json::from_str(include_str!("../scenarios/stock.json"))?;
+        let mut revision = input["encoding"]["schema"].clone();
+        revision["fields"][1]["type"] = json!("long");
+        input["encoding"]["revisions"] = json!([revision]);
+        let scenario = Scenario::parse(&input.to_string())?;
+        assert_eq!(scenario.plan()["writer_schemas"], 2);
+        input["encoding"]["revisions"][0]["fields"][1]["type"] = json!("boolean");
+        assert!(Scenario::parse(&input.to_string()).is_err());
         Ok(())
     }
 }
