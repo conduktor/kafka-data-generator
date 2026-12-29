@@ -140,7 +140,7 @@ Use `SSL` for TLS or `SASL_SSL` with `PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512`
 Preview the first order offline.
 
 ```sh
-docker run --rm conduktor/kafka-data-generator:0.4.0 preview checkout | head -n 4
+docker run --rm conduktor/kafka-data-generator:0.5.0 preview checkout | head -n 4
 ```
 
 To run the same scenario against a local broker, start the bundled Compose stack.

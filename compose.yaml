@@ -20,7 +20,7 @@ services:
       retries: 20
 
   generator:
-    image: ${DATAGEN_IMAGE:-conduktor/kafka-data-generator:0.4.0}
+    image: ${DATAGEN_IMAGE:-conduktor/kafka-data-generator:0.5.0}
     command: ["run", "checkout", "--repeat"]
     environment:
       KAFKA_TOPIC_MODE: demo
