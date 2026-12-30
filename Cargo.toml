@@ -1,8 +1,8 @@
 [package]
 name = "kafka-data-generator"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
-description = "Generate JSONL offline or stream synthetic JSON, Avro and Protobuf records to Kafka"
+description = "Generate JSONL offline or stream synthetic JSON, Avro, Protobuf, text and binary values to Kafka"
 license = "Apache-2.0"
 repository = "https://github.com/conduktor/kafka-data-generator"
 keywords = ["kafka", "avro", "jsonl", "data-generator", "synthetic-data"]

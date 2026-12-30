@@ -66,7 +66,7 @@ kafka-data-generator run skew.json
 
 ### Mix small and large messages
 
-The [sizes scenario](scenarios/sizes.json) sends 500 records/s. It draws each binary value's size from a weighted mix of 500 bytes (90%), 5,000 bytes (9%) and 100,000 bytes (1%). The seed makes the draws reproducible. To try the examples from a checkout, run `cargo install --locked --path .` at the repository root.
+The [sizes scenario](scenarios/sizes.json) sends 500 records/s. It draws each binary value's size from a weighted mix of 500 bytes (90%), 5,000 bytes (9%) and 100,000 bytes (1%). The seed makes the draws reproducible.
 
 ```sh
 kafka-data-generator plan sizes --sample 1000
@@ -204,7 +204,7 @@ Use `SSL` for TLS or `SASL_SSL` with `PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512`
 Preview the first order offline.
 
 ```sh
-docker run --rm conduktor/kafka-data-generator:0.6.0 preview checkout | head -n 4
+docker run --rm conduktor/kafka-data-generator:0.7.0 preview checkout | head -n 4
 ```
 
 To run the same scenario against a local broker, start the bundled Compose stack.
