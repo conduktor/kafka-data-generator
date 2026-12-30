@@ -12,7 +12,9 @@ use serde_json::{Value, json};
 
 use crate::{
     Limit, Result,
-    distribution::Variables,
+    distribution::{ByteSize, SampleMode, Variables, ascii},
+    encoding::Writer,
+    metrics::SizeStats,
     schedule::{self, Stage},
     schema::Generator,
 };
@@ -22,14 +24,7 @@ struct Spec {
     source: Source,
     stages: Vec<Stage>,
     #[serde(flatten)]
-    routing: Routing,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
-enum Routing {
-    Single(Output),
-    Multiple { outputs: Vec<Output> },
+    routing: serde_json::Map<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -38,7 +33,7 @@ pub struct Output {
     pub topic: String,
     key: String,
     encoding: Encoding,
-    pad_to_bytes: Option<usize>,
+    pad_to_bytes: Option<ByteSize>,
     #[serde(default)]
     when: BTreeMap<String, Value>,
     #[serde(default)]
@@ -90,7 +85,13 @@ struct Step {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 enum Encoding {
-    Json,
+    Json {},
+    Text {
+        size: Option<ByteSize>,
+    },
+    Binary {
+        size: ByteSize,
+    },
     Protobuf(Proto),
     Avro {
         #[serde(deserialize_with = "parse_schema")]
@@ -160,11 +161,33 @@ struct Route {
     copies: usize,
 }
 
-pub struct Record {
+pub struct Record<T = Value> {
     pub at: Duration,
     pub output: usize,
     pub key: String,
-    pub value: Value,
+    pub value: T,
+}
+
+// Keep generated binary records out of the JSON/base64 path when publishing.
+pub(crate) enum Payload {
+    Datum(Value),
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+impl Record<Payload> {
+    fn preview(self) -> Record {
+        Record {
+            at: self.at,
+            output: self.output,
+            key: self.key,
+            value: match self.value {
+                Payload::Datum(v) => v,
+                Payload::Text(text) => Value::String(text),
+                Payload::Binary(bytes) => Value::String(STANDARD.encode(bytes)),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -178,6 +201,14 @@ pub struct Event {
 
 impl Event {
     pub fn read(line: &str, scenario: &Scenario, previous_ms: u64) -> Result<Record> {
+        Self::decode(line, scenario, previous_ms).map(Record::preview)
+    }
+
+    pub(crate) fn decode(
+        line: &str,
+        scenario: &Scenario,
+        previous_ms: u64,
+    ) -> Result<Record<Payload>> {
         let event: Self = serde_json::from_str(line)?;
         // A trace can only write to topics explicitly declared by the scenario.
         let output = scenario.output_index(&event.topic)?;
@@ -185,18 +216,45 @@ impl Event {
             return Err("at_ms must be nondecreasing".into());
         }
         let destination = &scenario.outputs[output];
-        if event.value.is_null() {
+        let value = if event.value.is_null() {
             if event.key.is_empty() || destination.tombstone_when.is_empty() {
                 return Err("undeclared tombstone or missing key".into());
             }
-        } else if event.key != destination.key(&event.value)? {
-            return Err("key does not match the configured field".into());
-        }
+            Payload::Datum(Value::Null)
+        } else if destination.is_raw() {
+            let Value::String(text) = event.value else {
+                return Err("expected a string for a text or base64 binary trace value".into());
+            };
+            if event.key.is_empty() {
+                return Err("raw values require a nonempty Kafka key".into());
+            }
+            match &destination.encoding {
+                Encoding::Binary { size } => {
+                    let bytes = STANDARD.decode(text)?;
+                    if !size.contains(bytes.len()) {
+                        return Err("binary value length does not match encoding.size".into());
+                    }
+                    Payload::Binary(bytes)
+                }
+                Encoding::Text { size } => {
+                    if size.as_ref().is_some_and(|s| !s.contains(text.len())) {
+                        return Err("text value length does not match encoding.size".into());
+                    }
+                    Payload::Text(text)
+                }
+                _ => unreachable!(),
+            }
+        } else {
+            if event.key != destination.key(&event.value)? {
+                return Err("key does not match the configured field".into());
+            }
+            Payload::Datum(event.value)
+        };
         Ok(Record {
             at: Duration::from_millis(event.at_ms),
             output,
             key: event.key,
-            value: event.value,
+            value,
         })
     }
 }
@@ -221,12 +279,15 @@ impl TryFrom<Spec> for Scenario {
         let Spec {
             mut source,
             stages,
-            routing,
+            mut routing,
         } = spec;
         schedule::validate(&stages)?;
-        let outputs = match routing {
-            Routing::Single(output) => vec![output],
-            Routing::Multiple { outputs } => outputs,
+        // Select the shape before parsing outputs so serde reports the invalid field
+        // instead of hiding the error behind an untagged routing enum.
+        let outputs: Vec<Output> = match routing.remove("outputs") {
+            Some(values) if routing.is_empty() => serde_json::from_value(values)?,
+            Some(_) => return Err("outputs cannot be combined with single-output fields".into()),
+            None => vec![serde_json::from_value(Value::Object(routing))?],
         };
         if outputs.is_empty() || source.period() == 0 {
             return Err("at least one output and one source value are required".into());
@@ -234,13 +295,24 @@ impl TryFrom<Spec> for Scenario {
         for (i, output) in outputs.iter().enumerate() {
             let topic = &output.topic;
             validate_topic(topic)?;
-            if let Some(size) = output.pad_to_bytes
-                && (!output.is_json()
+            if let Some(size) = &output.pad_to_bytes {
+                size.validate()?;
+                if !output.is_json()
                     || output.key == "padding"
-                    || !(1..=crate::distribution::MAX_BYTES).contains(&size)
-                    || matches!(source, Source::Schema { .. }))
-            {
-                return Err("pad_to_bytes needs a JSON template, a key other than padding and a size from 1 to 1048576".into());
+                    || matches!(source, Source::Schema { .. })
+                {
+                    return Err(
+                        "pad_to_bytes needs a JSON template and a key other than padding".into(),
+                    );
+                }
+            }
+            if let Some(size) = output.raw_size() {
+                size.validate()?;
+                if output.value.is_some() {
+                    return Err("choose encoding.size or a text value template, not both".into());
+                }
+            } else if output.is_raw() && output.value.is_none() {
+                return Err("text encoding requires encoding.size or a value template".into());
             }
             if !output.compact && !output.tombstone_when.is_empty() {
                 return Err(format!("tombstone_when on '{topic}' requires compact").into());
@@ -253,7 +325,7 @@ impl TryFrom<Spec> for Scenario {
             schema, generator, ..
         } = &mut source
         {
-            // The writer schema is also the data source. Keep a single copy in the scenario.
+            // The writer schema is also the data source for Avro and Protobuf.
             let [output] = outputs.as_slice() else {
                 return Err("schema sources require a single output".into());
             };
@@ -261,7 +333,7 @@ impl TryFrom<Spec> for Scenario {
                 return Err("schema sources write the full generated value".into());
             }
             let compiled = match (&output.encoding, schema.take()) {
-                (Encoding::Json, Some(schema)) => Arc::new(Generator::parse(
+                (Encoding::Json {}, Some(schema)) => Arc::new(Generator::parse(
                     "json-schema",
                     &serde_json::to_vec(&schema)?,
                     None,
@@ -301,21 +373,14 @@ impl TryFrom<Spec> for Scenario {
             } else {
                 (Duration::ZERO, 1)
             };
-            let sample = source.value(row, 0, offset)?;
+            let sample = source.value(row, 0, offset, SampleMode::Validate)?;
             for (i, output) in outputs.iter().enumerate() {
                 if !source.matches(row, &sample, &output.when)? {
                     continue;
                 }
-                let value = output.project(&sample, row)?;
-                output.key(&value)?;
                 let tombstone = !output.tombstone_when.is_empty()
                     && source.matches(row, &sample, &output.tombstone_when)?;
-                if !tombstone {
-                    output.encode_protobuf(&value)?;
-                    for schema in output.schemas() {
-                        apache_avro::types::Value::try_from(value.clone())?.resolve(schema)?;
-                    }
-                }
+                output.validate_sample(&sample, source.seed(), row, tombstone)?;
                 routes.push(Route {
                     row,
                     output: i,
@@ -405,6 +470,14 @@ impl Scenario {
     }
 
     pub fn records(&self, limit: Limit, run: u64) -> impl Iterator<Item = Result<Record>> {
+        self.messages(limit, run).map(|r| r.map(Record::preview))
+    }
+
+    pub(crate) fn messages(
+        &self,
+        limit: Limit,
+        run: u64,
+    ) -> impl Iterator<Item = Result<Record<Payload>>> {
         let mut source = Value::Null;
         let mut last = None;
         let mut lifecycle =
@@ -424,18 +497,57 @@ impl Scenario {
             } = self.routes[route];
             // Reuse the same source row, including its generated timestamp, across outputs.
             if last != Some(index) {
-                source = self.source.value(index, run, at)?;
+                source = self.source.value(index, run, at, SampleMode::Generate)?;
                 last = Some(index);
             }
-            let value = self.outputs[output].project(&source, index)?;
-            let key = self.outputs[output].key(&value)?;
+            let (key, value) = self.outputs[output].payload(
+                &source,
+                self.source.seed(),
+                index,
+                SampleMode::Generate,
+            )?;
             Ok(Record {
                 at,
                 output,
                 key,
-                value: if tombstone { Value::Null } else { value },
+                value: if tombstone {
+                    Payload::Datum(Value::Null)
+                } else {
+                    value
+                },
             })
         })
+    }
+
+    /// Measure a prefix of one cycle offline using the publication encoders.
+    pub fn plan_with_sizes(&self, count: std::num::NonZeroUsize) -> Result<Value> {
+        let writers = self
+            .outputs
+            .iter()
+            .map(|o| o.writers(None))
+            .collect::<Result<Vec<_>>>()?;
+        let mut sent = vec![0; self.outputs.len()];
+        let mut stats = SizeStats::default();
+        let mut by_topic: Vec<_> = self.outputs.iter().map(|_| SizeStats::default()).collect();
+        for message in self.messages(Limit::Default, 0).take(count.get()) {
+            let Record { output, value, .. } = message?;
+            let versions = &writers[output];
+            let writer = &versions[sent[output] % versions.len()];
+            let len = writer.payload(value)?.map_or(0, |v| v.len());
+            stats.record(len);
+            if self.outputs.len() > 1 {
+                by_topic[output].record(len);
+            }
+            sent[output] += 1;
+        }
+        let mut plan = self.plan();
+        plan["value_bytes"] = stats.summary();
+        if let Some(topics) = plan.get_mut("topics").and_then(Value::as_array_mut) {
+            for (topic, sizes) in topics.iter_mut().zip(by_topic) {
+                topic["value_bytes"] = sizes.summary();
+            }
+        }
+        Ok(plan)
     }
 
     pub fn plan(&self) -> Value {
@@ -451,13 +563,29 @@ impl Scenario {
             };
         }
         let records: u128 = counts.iter().sum();
-        let mut topics: Vec<_> = self.outputs.iter().zip(counts).map(|(o,count)| json!({
-            "topic": o.topic, "key": o.key, "records": count,
-            "encoding": match o.encoding { Encoding::Json => "json", Encoding::Avro {..} => "avro", Encoding::Protobuf(_) => "protobuf" }
-        })).collect();
+        let mut topics: Vec<_> = self
+            .outputs
+            .iter()
+            .zip(counts)
+            .map(|(o, count)| {
+                json!({
+                    "topic": o.topic, "key": o.key, "records": count,
+                    "encoding": match o.encoding {
+                        Encoding::Json {} => "json",
+                        Encoding::Avro {..} => "avro",
+                        Encoding::Protobuf(_) => "protobuf",
+                        Encoding::Text {..} => "text",
+                        Encoding::Binary {..} => "binary",
+                    }
+                })
+            })
+            .collect();
         for (topic, output) in topics.iter_mut().zip(&self.outputs) {
-            if let Some(size) = output.pad_to_bytes {
+            if let Some(size) = &output.pad_to_bytes {
                 topic["pad_to_bytes"] = json!(size);
+            }
+            if let Some(size) = output.raw_size() {
+                topic["size"] = json!(size);
             }
             if output.compact {
                 topic["compact"] = json!(true);
@@ -484,8 +612,21 @@ impl Scenario {
 }
 
 impl Output {
+    pub(crate) fn writers(&self, ids: Option<&[u32]>) -> Result<Vec<Writer<'_>>> {
+        Ok(match &self.encoding {
+            Encoding::Json {} => vec![Writer::Json],
+            Encoding::Protobuf(proto) => vec![Writer::Protobuf(&proto.0)],
+            Encoding::Binary { .. } | Encoding::Text { .. } => vec![Writer::Raw],
+            Encoding::Avro { .. } => self
+                .schemas()
+                .enumerate()
+                .map(|(i, schema)| Writer::avro(schema, ids.map_or(0, |ids| ids[i])))
+                .collect::<Result<_>>()?,
+        })
+    }
+
     pub fn is_json(&self) -> bool {
-        matches!(self.encoding, Encoding::Json)
+        matches!(self.encoding, Encoding::Json {})
     }
 
     pub fn encode_protobuf(&self, value: &Value) -> Result<Option<Vec<u8>>> {
@@ -495,7 +636,67 @@ impl Output {
         }
     }
 
-    fn project(&self, source: &Value, index: usize) -> Result<Value> {
+    fn is_raw(&self) -> bool {
+        matches!(
+            self.encoding,
+            Encoding::Text { .. } | Encoding::Binary { .. }
+        )
+    }
+
+    fn raw_size(&self) -> Option<&ByteSize> {
+        match &self.encoding {
+            Encoding::Text { size } => size.as_ref(),
+            Encoding::Binary { size } => Some(size),
+            _ => None,
+        }
+    }
+
+    fn validate_sample(
+        &self,
+        sample: &Value,
+        seed: u64,
+        index: usize,
+        tombstone: bool,
+    ) -> Result<()> {
+        // No need to materialize a sized buffer just to validate its key.
+        if self.raw_size().is_some() {
+            self.key(sample)?;
+            return Ok(());
+        }
+        let (_, payload) = self.payload(sample, seed, index, SampleMode::Validate)?;
+        if !tombstone && let Payload::Datum(value) = payload {
+            self.encode_protobuf(&value)?;
+            for schema in self.schemas() {
+                apache_avro::types::Value::try_from(value.clone())?.resolve(schema)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn payload(
+        &self,
+        source: &Value,
+        seed: u64,
+        index: usize,
+        mode: SampleMode,
+    ) -> Result<(String, Payload)> {
+        // Address the record by its source index, so delays, retries and fan-out
+        // never change which length was drawn or move the key distribution.
+        let rng =
+            || fastrand::Rng::with_seed(fastrand::Rng::with_seed(seed).u64(..) ^ index as u64);
+        if let Some(size) = self.raw_size() {
+            let key = self.key(source)?;
+            let mut rng = rng();
+            let len = size.sample(&mut rng);
+            let payload = if matches!(self.encoding, Encoding::Binary { .. }) {
+                let mut bytes = vec![0; len];
+                rng.fill(&mut bytes);
+                Payload::Binary(bytes)
+            } else {
+                Payload::Text(ascii(&mut rng, len)?)
+            };
+            return Ok((key, payload));
+        }
         let mut value = match &self.value {
             None => source.clone(),
             Some(template) => {
@@ -504,7 +705,18 @@ impl Output {
                 value
             }
         };
-        if let Some(size) = self.pad_to_bytes {
+        if self.is_raw() {
+            let Value::String(text) = value else {
+                return Err("text value must render a string".into());
+            };
+            return Ok((self.key(source)?, Payload::Text(text)));
+        }
+        if let Some(sizes) = &self.pad_to_bytes {
+            let mut rng = rng();
+            let size = match mode {
+                SampleMode::Validate => sizes.minimum(),
+                SampleMode::Generate => sizes.sample(&mut rng),
+            };
             let object = value
                 .as_object_mut()
                 .ok_or("pad_to_bytes requires a JSON object")?;
@@ -518,16 +730,17 @@ impl Output {
             let remaining = size
                 .checked_sub(used)
                 .ok_or_else(|| format!("JSON value needs {used} bytes, pad_to_bytes is {size}"))?;
-            let mut rng = fastrand::Rng::with_seed(index as u64);
-            value["padding"] = crate::distribution::ascii(&mut rng, remaining)?.into();
+            if mode == SampleMode::Generate {
+                value["padding"] = ascii(&mut rng, remaining)?.into();
+            }
         }
-        Ok(value)
+        Ok((self.key(&value)?, Payload::Datum(value)))
     }
 
     pub fn schemas(&self) -> impl Iterator<Item = &Schema> {
         let (first, rest): (Option<&Schema>, &[Schema]) = match &self.encoding {
-            Encoding::Json | Encoding::Protobuf(_) => (None, &[]),
             Encoding::Avro { schema, revisions } => (Some(schema), revisions),
+            _ => (None, &[]),
         };
         first.into_iter().chain(rest)
     }
@@ -542,6 +755,15 @@ impl Output {
 }
 
 impl Source {
+    fn seed(&self) -> u64 {
+        match self {
+            Self::Payments => 0,
+            Self::Schema { seed, .. }
+            | Self::Templates { seed, .. }
+            | Self::Lifecycle { seed, .. } => *seed,
+        }
+    }
+
     fn period(&self) -> usize {
         match self {
             Self::Payments => 6,
@@ -576,7 +798,7 @@ impl Source {
         }
         Ok(matches)
     }
-    fn value(&self, n: usize, run: u64, elapsed: Duration) -> Result<Value> {
+    fn value(&self, n: usize, run: u64, elapsed: Duration, mode: SampleMode) -> Result<Value> {
         let row = n % self.period();
         let cycle = n / self.period();
         let (template, seed, vars, step) = match self {
@@ -595,7 +817,7 @@ impl Source {
             }
         };
         let mut value = template.clone();
-        let mut sample = vars.sampler(*seed, if step.is_some() { cycle } else { n });
+        let mut sample = vars.sampler(*seed, if step.is_some() { cycle } else { n }, mode);
         render(&mut value, &mut |name| {
             if let Some(var) = name.strip_prefix("var.") {
                 return sample(var);
@@ -724,7 +946,9 @@ mod tests {
     fn custom_avro_checks_every_template_before_publishing() -> Result<()> {
         let input = include_str!("../scenarios/stock.json");
         let scenario = Scenario::parse(input)?;
-        let value = scenario.source.value(3, 0, Duration::ZERO)?;
+        let value = scenario
+            .source
+            .value(3, 0, Duration::ZERO, SampleMode::Generate)?;
         assert_eq!(value, json!({"sku":"sku-1", "delta":-1, "sequence":3}));
         assert!(Scenario::parse(&input.replace("-1,", "false,")).is_err());
         assert!(Scenario::parse(&input.replace(r#""key": "sku""#, r#""key": "missing""#)).is_err());
@@ -734,8 +958,12 @@ mod tests {
     #[test]
     fn templates_preserve_types_and_correlate_events() -> Result<()> {
         let s = Scenario::parse(include_str!("../scenarios/traffic.json"))?;
-        let a = s.source.value(2, 0, Duration::from_millis(15))?;
-        let b = s.source.value(3, 0, Duration::from_millis(35))?;
+        let a = s
+            .source
+            .value(2, 0, Duration::from_millis(15), SampleMode::Generate)?;
+        let b = s
+            .source
+            .value(3, 0, Duration::from_millis(35), SampleMode::Generate)?;
         assert_eq!(a["elapsed_ms"], 15);
         assert_eq!(b["event"], "checkout");
         assert_eq!(s.outputs[0].key(&a)?, "session-1");

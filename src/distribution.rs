@@ -1,12 +1,92 @@
 use std::collections::BTreeMap;
 
 use fastrand::Rng;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::Result;
 
 pub(crate) const MAX_BYTES: usize = 1 << 20;
+
+// Check every configured byte bucket before the first record reaches Kafka.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum SampleMode {
+    Validate,
+    Generate,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(
+    untagged,
+    expecting = "a byte count or an array of {bytes, weight} entries"
+)]
+pub(crate) enum ByteSize {
+    Fixed(usize),
+    Mix(Vec<WeightedSize>),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WeightedSize {
+    bytes: usize,
+    weight: u32,
+}
+
+impl ByteSize {
+    pub fn validate(&self) -> Result<()> {
+        let valid = |size| (1..=MAX_BYTES).contains(&size);
+        let allowed = match self {
+            Self::Fixed(n) => valid(*n),
+            Self::Mix(entries) => {
+                !entries.is_empty() && entries.iter().all(|e| valid(e.bytes) && e.weight > 0)
+            }
+        };
+        if !allowed {
+            return Err(format!(
+                "size must be 1..={MAX_BYTES} bytes or a nonempty list of sizes with positive weights"
+            ).into());
+        }
+        Ok(())
+    }
+
+    pub fn sample(&self, rng: &mut Rng) -> usize {
+        match self {
+            Self::Fixed(n) => *n,
+            Self::Mix(entries) => {
+                let total: u64 = entries.iter().map(|e| u64::from(e.weight)).sum();
+                let mut draw = rng.u64(..total);
+                for entry in entries {
+                    if draw < u64::from(entry.weight) {
+                        return entry.bytes;
+                    }
+                    draw -= u64::from(entry.weight);
+                }
+                unreachable!("validated nonempty distribution")
+            }
+        }
+    }
+
+    pub fn minimum(&self) -> usize {
+        match self {
+            Self::Fixed(n) => *n,
+            Self::Mix(entries) => entries.iter().map(|e| e.bytes).min().unwrap_or_default(),
+        }
+    }
+
+    fn maximum(&self) -> usize {
+        match self {
+            Self::Fixed(n) => *n,
+            Self::Mix(entries) => entries.iter().map(|e| e.bytes).max().unwrap_or_default(),
+        }
+    }
+
+    pub fn contains(&self, size: usize) -> bool {
+        match self {
+            Self::Fixed(n) => *n == size,
+            Self::Mix(entries) => entries.iter().any(|e| e.bytes == size),
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
@@ -14,7 +94,7 @@ enum Spec {
     Uniform { cardinality: u32 },
     Zipf { cardinality: u32, exponent: f64 },
     Hot { cardinality: u32, share: f64 },
-    Bytes { size: usize },
+    Bytes { size: ByteSize },
 }
 
 #[derive(Default, Deserialize)]
@@ -25,7 +105,7 @@ enum Distribution {
     Uniform(u32),
     Zipf(Zipf),
     Hot(u32, f64),
-    Bytes(usize),
+    Bytes(ByteSize),
 }
 
 impl TryFrom<BTreeMap<String, Spec>> for Variables {
@@ -67,11 +147,9 @@ impl TryFrom<BTreeMap<String, Spec>> for Variables {
                         format!("'{name}' requires cardinality >= 2 and 0 <= share <= 1").into(),
                     );
                 }
-                Spec::Bytes { size } if (1..=MAX_BYTES).contains(&size) => {
+                Spec::Bytes { size } => {
+                    size.validate()?;
                     Distribution::Bytes(size)
-                }
-                Spec::Bytes { .. } => {
-                    return Err(format!("'{name}' requires 1 <= size <= {MAX_BYTES} bytes").into());
                 }
             };
             // Stable FNV-1a name hash. Adding another variable must never move a key.
@@ -85,7 +163,12 @@ impl TryFrom<BTreeMap<String, Spec>> for Variables {
 }
 
 impl Variables {
-    pub(crate) fn sampler(&self, seed: u64, index: usize) -> impl FnMut(&str) -> Result<Value> {
+    pub(crate) fn sampler(
+        &self,
+        seed: u64,
+        index: usize,
+        mode: SampleMode,
+    ) -> impl FnMut(&str) -> Result<Value> {
         // Bound repeated references as well as individual fields.
         let mut remaining = MAX_BYTES;
         move |name| {
@@ -102,7 +185,12 @@ impl Variables {
                 Distribution::Hot(n, share) => {
                     if rng.f64() < share { 0 } else { rng.u32(1..n) }.into()
                 }
-                Distribution::Bytes(size) => {
+                Distribution::Bytes(ref sizes) => {
+                    // A rare large field must fit even in the smallest padded value.
+                    let size = match mode {
+                        SampleMode::Validate => sizes.maximum(),
+                        SampleMode::Generate => sizes.sample(&mut rng),
+                    };
                     remaining = remaining
                         .checked_sub(size)
                         .ok_or("generated bytes exceed 1 MiB per source row")?;

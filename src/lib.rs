@@ -1,5 +1,6 @@
 mod connection;
 mod distribution;
+mod encoding;
 pub mod kafka;
 mod metrics;
 pub mod scenario;
