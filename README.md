@@ -2,6 +2,8 @@
 
 Build reproducible Kafka benchmarks from rate profiles. Generate JSONL offline, stream correlated JSON, Avro and Protobuf records across topics, or replay the same keys, payloads and timing against different consumers.
 
+[Open the playground](https://www.conduktor.io/tools/kafka-data-generator#playground) to shape traffic and see how keys spread across partitions.
+
 ![Constant rate, linear ramp, staircase, periodic bursts, sine wave, exponential ramp, Gaussian peak and seeded arrivals.](assets/profiles.svg)
 
 The [benchmark scenario](scenarios/benchmark.json) schedules **8,137 records over 75 seconds**. It steps from 100 to 400 records/s to find a saturation point, pauses for five seconds to measure lag recovery, then sends 250 ms bursts every two seconds.
