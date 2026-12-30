@@ -1,6 +1,6 @@
 # Kafka Data Generator
 
-Build reproducible Kafka benchmarks from rate profiles. Generate JSONL offline, stream correlated JSON, Avro and Protobuf records across topics, or replay the same keys, payloads and timing against different consumers.
+Build reproducible Kafka benchmarks from rate profiles. Stream correlated JSON, Avro or Protobuf records across topics, mix small and large binary or text values, then replay the same traffic against different consumers.
 
 [Open the playground](https://www.conduktor.io/tools/kafka-data-generator#playground) to shape traffic and see how keys spread across partitions.
 
@@ -64,12 +64,36 @@ kafka-data-generator run skew.json
 
 `pad_to_bytes` adds a `padding` field to reach the exact serialized JSON value size. A `bytes` variable sets the size of just one ASCII field. Both exclude Kafka keys and headers. Keep `source.seed` fixed to reproduce the same values. A stage's `seed` controls arrival times independently.
 
-Compare `target_records_per_sec` with `records_per_sec` and `max_send_delay_ms` to see whether the producer kept up. `mb_per_sec` counts encoded value bytes before compression, in decimal MB/s. `ack_ms` reports approximate p50, p95 and p99 from enqueue to delivery callback, including batching and network time. Measure consumer latency separately.
+### Mix small and large messages
+
+The [sizes scenario](scenarios/sizes.json) sends 500 records/s. It draws each binary value's size from a weighted mix of 500 bytes (90%), 5,000 bytes (9%) and 100,000 bytes (1%). The seed makes the draws reproducible. To try the examples from a checkout, run `cargo install --locked --path .` at the repository root.
+
+```sh
+kafka-data-generator plan sizes --sample 1000
+kafka-data-generator run sizes
+
+# Same keys and rate, 1,000 bytes of printable text per record
+kafka-data-generator example sizes |
+  jq '.encoding = {"type":"text","size":1000}' | kafka-data-generator run -
+```
+
+`encoding.size`, `pad_to_bytes` and the `bytes` variable accept a byte count (1 to 1,048,576) or a list of `{"bytes":500,"weight":90}` entries with positive integer weights. Check your broker and producer limits for large records.
+
+For a UTF-8 template, use `"encoding":{"type":"text"}` and `"value":"online {{source.device}}"` at the output level. Text and binary outputs take their Kafka key from the source. JSONL traces encode binary values in Base64. Replay restores the original bytes.
+
+### Read the results
+
+`plan --sample N` measures the first N records offline, stopping at the end of one cycle. It also breaks down sizes by topic. Offline runs use 0 for `{{run}}`, so a live run ID can change the length of a template.
+
+`run` and `replay` report serialized sizes in `value_bytes` and throughput in decimal MB/s (`mb_per_sec`) before compression. Keys and headers are excluded. Tombstones count as zero bytes. Above 4,096 distinct sizes, `percentiles_approximate` flags the p50, p95 and p99 estimates.
+
+Compare `target_records_per_sec` with `records_per_sec` and `max_send_delay_ms` to see whether the producer kept up. `ack_ms` measures enqueue to delivery callback, including batching and network time. Measure consumer latency separately.
 
 ## Generate from a schema
 
 ```sh
 kafka-data-generator from-schema json-schema order.json --seed 42 --count 100
+kafka-data-generator from-schema avro order.avsc --sizes --count 1000
 kafka-data-generator from-schema avro order.avsc --scenario orders --key id > orders.json
 kafka-data-generator preview orders.json | head -n 3
 
@@ -78,7 +102,9 @@ kafka-data-generator from-schema protobuf orders.pb --message shop.Order \
   --scenario orders.raw --key orderId > orders-raw.json
 ```
 
-Without `--scenario`, the command writes JSONL. With it, the scenario embeds the schema and generates a new sample at each deadline. Choose a required, nonempty string or numeric key. Use the Protobuf JSON field name, such as `orderId` for `order_id`.
+`from-schema` writes JSONL by default. Use `--sizes` to estimate the size distribution offline. The default is 100 samples. Set `--count` to change it. The CLI serializes each sample with your schema. Avro values include the five-byte Registry prefix.
+
+Use `--scenario` to embed the schema and generate a new sample at each deadline. Choose a required, nonempty string or numeric key. Use the Protobuf JSON field name, such as `orderId` for `order_id`.
 
 Avro uses Schema Registry. Protobuf writes raw message bytes. JSON Schema supports objects, arrays, enums, bounds, local references, UUIDs and date-times. Recursive types, remote references and unsupported constraints such as `pattern` fail offline.
 

@@ -3,7 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export DATAGEN_IMAGE="${DATAGEN_IMAGE:-kafka-data-generator:local}"
 stack=(docker compose -p "datagen-test-$$" -f compose.yaml)
-trap '"${stack[@]}" down -v' EXIT
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"; "${stack[@]}" down -v' EXIT
 trap '"${stack[@]}" logs --tail 30 generator' ERR
 
 docker run --rm --pull never "$DATAGEN_IMAGE" preview |
@@ -67,14 +68,19 @@ jq '.pad_to_bytes = 1536' scenarios/distribution.json |
   "${generator[@]}" run - --count 500 |
   jq -e '.acknowledged == 500 and .target_records_per_sec == 1000 and
     .records_per_sec > 0 and .mb_per_sec > 0 and .bytes_sent == 768000 and
+    .value_bytes.mean == 1536 and .value_bytes.p99 == 1536 and
     .ack_ms.p50 > 0 and .ack_ms.p50 <= .ack_ms.p95 and .ack_ms.p95 <= .ack_ms.p99'
 timeout 30 "${broker[@]}" rpk topic consume orders.benchmark -o :end |
   jq -se 'length == 500 and all(.[]; (.value | utf8bytelength) == 1536 and (.value | fromjson | .payload | length) == 1024)'
 
 # The schema drives values across cycles and the broker decodes the real Avro wire format.
+sizes=$(jq '.encoding.schema' scenarios/stock.json |
+  "${generator[@]}" from-schema avro - --seed 42 --sizes --count 10 | jq '.value_bytes')
 jq '.encoding.schema' scenarios/stock.json |
   "${generator[@]}" from-schema avro - --seed 42 --scenario sampled.stock --key sku |
-  "${generator[@]}" run - --count 10 | jq -e '.acknowledged == 10'
+  "${generator[@]}" run - --count 10 | jq -e --argjson sizes "$sizes" '.acknowledged == 10 and .value_bytes == $sizes'
+timeout 30 "${broker[@]}" rpk topic consume sampled.stock -o :end -f '%V\n' |
+  jq -se --argjson sizes "$sizes" 'add == $sizes.total'
 timeout 30 "${broker[@]}" rpk topic consume sampled.stock --use-schema-registry=value -o :end -f '%v\n' |
   jq -se 'length == 10 and (map(.sku) | unique | length) == 10'
 
@@ -86,6 +92,24 @@ for topic in orders.events payments.captured; do
   timeout 30 "${broker[@]}" rpk topic consume "$topic" -o :end |
     jq -se --argjson expected "$expected" 'map([.key,(.value|fromjson)]) | sort == $expected'
 done
+
+# The trace holds base64, Kafka holds the original bytes. Check both run and replay.
+"${generator[@]}" preview sizes > "$scratch/trace"
+sizes=$("${generator[@]}" plan sizes --sample 1000 | jq '.value_bytes')
+"${generator[@]}" run sizes |
+  jq -e --argjson sizes "$sizes" '.acknowledged == 1000 and .value_bytes == $sizes and .bytes_sent == $sizes.total'
+"${generator[@]}" replay sizes < "$scratch/trace" |
+  jq -e --argjson sizes "$sizes" '.acknowledged == 1000 and .value_bytes == $sizes'
+jq -r '[.key, .value] | @tsv' "$scratch/trace" "$scratch/trace" | LC_ALL=C sort > "$scratch/expected"
+timeout 30 "${broker[@]}" rpk topic consume payloads.benchmark -o :end -f '%k\t%v{base64}\n' |
+  LC_ALL=C sort > "$scratch/actual"
+cmp "$scratch/expected" "$scratch/actual"
+
+# UTF-8 strings are written without JSON delimiters. Count bytes even for multibyte text.
+jq '.topic="payloads.text" | .encoding={"type":"text"} | .value="café ☕"' scenarios/sizes.json |
+  "${generator[@]}" run - --count 20 | jq -e '.value_bytes.total == 180'
+timeout 30 "${broker[@]}" rpk topic consume payloads.text -o :end -f '%v\n' |
+  jq -Rse 'split("\n") | .[:-1] | length == 20 and all(.[]; . == "café ☕")'
 
 # Neither the generator nor the independent readers above should create a consumer group.
 "${broker[@]}" rpk group list --format json | jq -e 'length == 0'

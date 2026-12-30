@@ -1,5 +1,5 @@
 //! Compile schemas once, then generate records independently by (seed, index).
-use crate::Result;
+use crate::{Result, encoding::Writer, metrics::SizeStats};
 use apache_avro::{Schema, schema::ResolvedSchema};
 use fastrand::Rng;
 use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor, prost::Message};
@@ -20,7 +20,14 @@ const MAX_NODES: usize = 4096;
 #[derive(Debug)]
 pub struct Generator {
     root: Node,
-    message: Option<MessageDescriptor>,
+    format: Format,
+}
+
+#[derive(Debug)]
+enum Format {
+    Json,
+    Avro(Box<Schema>),
+    Protobuf(MessageDescriptor),
 }
 
 impl Generator {
@@ -33,7 +40,7 @@ impl Generator {
             return Err("message name applies only to protobuf".into());
         }
         let mut budget = Budget::default();
-        let mut descriptor = None;
+        let mut encoding = Format::Json;
         let root = match format {
             "json-schema" => {
                 let schema = serde_json::from_slice(bytes)?;
@@ -42,7 +49,9 @@ impl Generator {
             "avro" => {
                 let schema = Schema::parse(serde_json::from_slice(bytes)?)?;
                 let resolved = ResolvedSchema::new(&schema)?;
-                avro::compile(&schema, resolved.get_names(), None, 0, &mut budget)?
+                let root = avro::compile(&schema, resolved.get_names(), None, 0, &mut budget)?;
+                encoding = Format::Avro(Box::new(schema));
+                root
             }
             "protobuf" => {
                 let name = message
@@ -54,7 +63,7 @@ impl Generator {
                     format!("protobuf message {name} not found in FileDescriptorSet")
                 })?;
                 let node = protobuf::compile(&desc, 0, &mut budget)?;
-                descriptor = Some(desc);
+                encoding = Format::Protobuf(desc);
                 node
             }
             _ => {
@@ -69,7 +78,7 @@ impl Generator {
         }
         Ok(Self {
             root,
-            message: descriptor,
+            format: encoding,
         })
     }
 
@@ -89,12 +98,25 @@ impl Generator {
         Ok(self.root.sample(&mut rng))
     }
 
+    /// Sample the serialized Kafka value without a broker or Registry connection.
+    pub fn sizes(&self, seed: u64, count: std::num::NonZeroUsize) -> Result<Value> {
+        let writer = match &self.format {
+            Format::Json => Writer::Json,
+            Format::Avro(schema) => Writer::avro(schema, 0)?,
+            Format::Protobuf(_) => Writer::Protobuf(self),
+        };
+        let mut sizes = SizeStats::default();
+        for i in 0..count.get() {
+            sizes.record(writer.encode(self.sample(seed, i as u64)?)?.len());
+        }
+        Ok(sizes.summary())
+    }
+
     /// Encode an ordinary protobuf message, without Schema Registry framing.
     pub fn encode_protobuf(&self, value: &Value) -> Result<Vec<u8>> {
-        let desc = self
-            .message
-            .as_ref()
-            .ok_or("encoding requires a protobuf schema")?;
+        let Format::Protobuf(desc) = &self.format else {
+            return Err("encoding requires a protobuf schema".into());
+        };
         Ok(DynamicMessage::deserialize(desc.clone(), value)?.encode_to_vec())
     }
 }

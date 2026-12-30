@@ -10,7 +10,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use apache_avro::{Schema, writer::datum::GenericDatumWriter};
+use apache_avro::Schema;
 use futures_executor::block_on;
 use rdkafka::{
     ClientConfig,
@@ -26,7 +26,7 @@ use crate::connection::{Registry, client};
 use crate::{
     Limit, Result,
     metrics::Metrics,
-    scenario::{Event, Record, Scenario},
+    scenario::{Event, Payload, Record, Scenario},
 };
 
 const PARTITIONS: i32 = 3;
@@ -98,17 +98,6 @@ fn schema_id(topic: &str, schema: &Schema, register: bool) -> Result<u32> {
         .body_mut()
         .read_json()?;
     Ok(response.id)
-}
-
-fn encode(schema: &Schema, writer: &GenericDatumWriter, id: u32, value: Value) -> Result<Vec<u8>> {
-    // Schema Registry framing: magic byte, big-endian ID, then one Avro datum.
-    let mut bytes = vec![0];
-    bytes.extend(id.to_be_bytes());
-    writer.write_value(
-        &mut bytes,
-        apache_avro::types::Value::try_from(value)?.resolve(schema)?,
-    )?;
-    Ok(bytes)
 }
 
 const IN_FLIGHT: usize = 128;
@@ -275,7 +264,7 @@ impl Stream {
 
     pub fn publish(&self, producer: &FutureProducer, limit: Limit) -> Result<()> {
         let run = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros() as u64;
-        let events = self.scenario.records(limit, run);
+        let events = self.scenario.messages(limit, run);
         let duration = if matches!(limit, Limit::Default) {
             self.scenario.duration()
         } else {
@@ -304,7 +293,7 @@ impl Stream {
         duration: Option<Duration>,
     ) -> Result<Value> {
         let run = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros() as u64;
-        let events = self.scenario.records(Limit::Continuous, run).take_while(
+        let events = self.scenario.messages(Limit::Continuous, run).take_while(
             |event| !matches!((event, duration), (Ok(record), Some(end)) if record.at > end),
         );
         send(
@@ -321,7 +310,7 @@ impl Stream {
 pub fn replay(scenario: &Scenario, input: impl BufRead) -> Result<()> {
     let mut previous = 0;
     let mut events = input.lines().enumerate().map(|(i, line)| {
-        let event = Event::read(&line?, scenario, previous)
+        let event = Event::decode(&line?, scenario, previous)
             .map_err(|e| format!("trace line {}: {e}", i + 1))?;
         previous = event.at.as_millis().try_into()?;
         Ok(event)
@@ -360,17 +349,13 @@ fn send(
     producer: &FutureProducer,
     scenario: &Scenario,
     schema_ids: &[Vec<u32>],
-    events: impl Iterator<Item = Result<Record>>,
+    events: impl Iterator<Item = Result<Record<Payload>>>,
     duration: Duration,
     until: Option<(Instant, &AtomicBool)>,
 ) -> Result<Value> {
     let mut writers = Vec::with_capacity(scenario.outputs.len());
     for (output, ids) in scenario.outputs.iter().zip(schema_ids) {
-        let mut versions = Vec::new();
-        for (schema, &id) in output.schemas().zip(ids) {
-            versions.push((schema, GenericDatumWriter::builder(schema).build()?, id));
-        }
-        writers.push(versions);
+        writers.push(output.writers(Some(ids))?);
     }
     let mut window = Window::new();
     let mut sent = vec![0u64; scenario.outputs.len()];
@@ -398,20 +383,11 @@ fn send(
             value,
         } = event?;
         let destination = &scenario.outputs[output];
+        let versions = &writers[output];
+        let writer = &versions[sent[output] as usize % versions.len()];
+        let bytes = writer.payload(value)?;
         let mut record = FutureRecord::<String, Vec<u8>>::to(&destination.topic).key(&key);
-        let bytes;
-        if !value.is_null() {
-            let versions = &writers[output];
-            bytes = if !versions.is_empty() {
-                let (schema, writer, id) = &versions[sent[output] as usize % versions.len()];
-                encode(schema, writer, *id, value)?
-            } else if let Some(bytes) = destination.encode_protobuf(&value)? {
-                bytes
-            } else {
-                serde_json::to_vec(&value)?
-            };
-            record = record.payload(&bytes);
-        }
+        record.payload = bytes.as_ref();
         if !window.enqueue(producer, record, start, at, stop)? {
             break;
         }
@@ -565,10 +541,10 @@ mod tests {
     fn avro_round_trip_uses_the_registered_id() -> Result<()> {
         let scenario = Scenario::parse(crate::PAYMENTS)?;
         let schema = scenario.outputs[0].schemas().next().unwrap();
-        let writer = GenericDatumWriter::builder(schema).build()?;
+        let writer = crate::encoding::Writer::avro(schema, 0x01020304)?;
         let reader = GenericDatumReader::builder(schema).build()?;
         let payment = scenario.records(Limit::Default, 123).next().unwrap()?.value;
-        let bytes = encode(schema, &writer, 0x01020304, payment.clone())?;
+        let bytes = writer.encode(payment.clone())?;
         assert_eq!(&bytes[..5], [0, 1, 2, 3, 4]);
         let decoded: Value = reader.read_value(&mut &bytes[5..])?.try_into()?;
         assert_eq!(decoded, payment);

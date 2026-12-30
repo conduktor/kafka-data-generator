@@ -1,0 +1,19 @@
+{
+  "topic": "payloads.benchmark",
+  "key": "device",
+  "encoding": {
+    "type": "binary",
+    "size": [
+      { "bytes": 500, "weight": 90 },
+      { "bytes": 5000, "weight": 9 },
+      { "bytes": 100000, "weight": 1 }
+    ]
+  },
+  "source": {
+    "type": "templates",
+    "seed": 42,
+    "vars": { "device": { "type": "uniform", "cardinality": 100 } },
+    "values": [{ "device": "device-{{var.device}}" }]
+  },
+  "stages": [{ "shape": "constant", "seconds": 2, "rate": 500 }]
+}
